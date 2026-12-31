@@ -1,0 +1,41 @@
+# 对应 APEX_R5C/local/settings.cfg；改键后可在这里调整动作名对应的物理键。
+[bindings]
+forward = "W"
+back = "S"
+left = "A"
+right = "D"
+sprint = "LSHIFT"
+crouch = "LCTRL"
+jump = "SPACE"
+ping = "MOUSE3"
+tactical = "MOUSE4"
+ultimate = "X"
+cycle = "Q"
+attack = "MOUSE1"
+aim = "MOUSE2"
+reload = "R"
+interact = "F"
+inspect = "E"
+melee = "C"
+grenade = "G"
+fire_mode = "B"
+primary = "1"
+secondary = "2"
+holster = "3"
+heal = "4"
+syringe = "5"
+medkit = "6"
+cell = "7"
+battery = "8"
+phoenix = "9"
+
+[slide]
+# 持续前进，达到滑铲速度后按住蹲键。
+run_ms = 800
+crouch_ms = 550
+
+[capture]
+# PNG 保留原分辨率。JPEG 宽度为 0 时也使用原分辨率。
+jpeg_width = 0
+jpeg_quality = 90
+fps = 20

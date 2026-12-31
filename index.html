@@ -3,179 +3,104 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#fbf3e1">
-  <title>Apex World Model ｜ 从靶场模拟器到游戏世界模型</title>
-  <meta name="description" content="我们把 Apex 本地靶场接入视觉智能体，逐步回看 471 个训练回合，研究如何让游戏世界模型预测动作的后果。">
-  <meta property="og:title" content="Apex World Model · 从靶场到世界模型">
-  <meta property="og:description" content="471 个真实训练回合。观察视觉策略如何拾枪、追踪和射击，探索动作条件世界模型的训练方法。">
-  <meta property="og:image" content="https://whoiskiwiizzz.github.io/apex-world-model/assets/range.webp">
-  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#ffffff">
+  <title>Apex Simulator: A Real-Time Testbed for Game World Models</title>
+  <meta name="description" content="技术报告：如何将 Apex 本地靶场封装为实时模拟器，采集游戏画面、动作与服务端状态，并用同一接口进行视觉 PPO 实验和世界模型数据采集。">
+  <meta property="og:title" content="Apex Simulator: A Real-Time Testbed for Game World Models">
+  <meta property="og:description" content="本地靶场的场景重置、键鼠控制、第一人称画面、状态采集和视觉强化学习。">
+  <meta property="og:image" content="https://whoiskiwiizzz.github.io/apex-world-model/assets/close.webp">
+  <meta property="og:type" content="article">
   <meta property="og:locale" content="zh_CN">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
-  <link rel="preload" href="assets/anton.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/source-sans-3.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
-  <script type="module" src="page.js"></script>
 </head>
 <body>
-  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
-    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17M13 5l7 7-7 7"/></symbol>
-    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
-    <symbol id="triangle" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 3.8v16.4L20 12Z"/></symbol>
-    <symbol id="pause" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 4h5v16H5zm9 0h5v16h-5z"/></symbol>
-    <symbol id="download" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
-  </svg>
-  <a class="skip" href="#main">跳至正文</a>
-  <header class="masthead">
-    <div class="wrap bar">
-      <a href="#top" class="brand" aria-label="Apex Sim 首页"><img src="assets/mark.svg" width="39" height="33" alt="">APEX SIM</a>
-      <nav id="navigation" aria-label="页面章节">
-        <a href="#simulator">模拟器</a><a href="#replay">回合回放</a><a href="#results">训练结果</a><a href="#world-model">世界模型</a>
-      </nav>
-      <a class="github" href="https://github.com/whoisKIWIIZZZ/apex-world-model">
-        <svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.16c-3.24.7-3.92-1.37-3.92-1.37-.53-1.35-1.3-1.71-1.3-1.71-1.06-.73.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.73 1.26 3.4.96.11-.75.41-1.26.74-1.55-2.58-.29-5.3-1.29-5.3-5.74 0-1.27.46-2.3 1.2-3.12-.12-.3-.51-1.48.12-3.08 0 0 .98-.31 3.2 1.2a11 11 0 0 1 5.83 0c2.22-1.51 3.2-1.2 3.2-1.2.63 1.6.24 2.78.12 3.08.74.82 1.2 1.85 1.2 3.12 0 4.46-2.72 5.44-5.31 5.73.42.36.79 1.07.79 2.16v3.19c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
-        GitHub <svg class="icon" aria-hidden="true"><use href="#external"/></svg>
+  <a class="skip" href="#abstract">跳至正文</a>
+  <header id="top" lang="en">
+    <h1>Apex Simulator:<br>A Real-Time Testbed for Game World Models</h1>
+    <p class="byline"><a href="https://github.com/whoisKIWIIZZZ">whoisKIWIIZZZ</a><span>Technical Report · December 2026</span></p>
+    <nav class="resources" aria-label="Project resources">
+      <a href="https://github.com/whoisKIWIIZZZ/apex-world-model">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 3l-4 18"/></svg>Code
       </a>
-      <button class="menu" type="button" aria-controls="navigation" aria-expanded="false" aria-label="章节导航"><span></span><span></span></button>
-    </div>
+      <a href="https://github.com/whoisKIWIIZZZ/apex-world-model#http-api">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6C9 4 5 4 2 5v14q5-1.5 10 1 5-2.5 10-1V5c-3-1-7-1-10 1Zm0 0v14"/></svg>API Reference
+      </a>
+      <a href="assets/episodes.csv" download>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 5.5v13c0 4.6 16 4.6 16 0v-13M4 12c0 4.6 16 4.6 16 0"/></svg>Episode Data
+      </a>
+    </nav>
+    <nav class="sections" aria-label="Sections">
+      <a href="#abstract">Abstract</a>
+      <a href="#simulator">Simulator</a>
+      <a href="#collection">State Collection</a>
+      <a href="#experiments">Experiments</a>
+    </nav>
   </header>
-  <main id="main">
-    <section id="top" class="hero" aria-labelledby="title">
-      <img class="landscape" src="assets/range.webp" width="1914" height="822" fetchpriority="high" alt="橙色机器人在岩壁上俯瞰峡谷靶场的概念插画">
-      <div class="wrap hero-copy">
-        <div class="eyebrow"><i class="slashes"></i> GAME AI RESEARCH</div>
-        <h1 id="title"><span>APEX</span> WORLD MODEL</h1>
-        <p class="tagline">从靶场模拟器到游戏世界模型</p>
-        <p class="intro">智能体看着画面拾枪、转身、追踪移动靶。<br class="desktop">在扣下扳机前，它能预判射击结果吗？</p>
-        <div class="hero-links">
-          <a class="primary" id="watch" href="#replay"><svg class="icon" aria-hidden="true"><use href="#triangle"/></svg>回放训练轨迹</a>
-          <a class="text-link" href="#simulator">了解实验方法 <svg class="icon" aria-hidden="true"><use href="#down"/></svg></a>
+  <main>
+    <figure aria-labelledby="overview">
+      <div class="pipeline">
+        <img src="assets/close.webp" alt="本地靶场中，第一人称视角下的移动假人和手持武器" width="720" height="328" fetchpriority="high">
+        <div class="channel vision">
+          <span class="link" lang="en">Window Capture</span>
+          <div><strong>视觉观测 <i>I<sub>t</sub></i></strong><span>384 × 216 的第一人称画面</span></div>
+        </div>
+        <div class="channel state">
+          <span class="link" lang="en">AgentLink</span>
+          <div><strong>服务端状态 <i>s<sub>t</sub></i></strong><span>玩家位姿、弹药与目标状态</span></div>
+        </div>
+        <div class="channel action">
+          <span class="link" lang="en">SendInput</span>
+          <div><strong>控制动作 <i>a<sub>t</sub></i></strong><span>按键组合与相对鼠标位移</span></div>
         </div>
       </div>
-    </section>
-    <div class="stats" aria-label="视觉 PPO 训练记录">
-      <dl class="wrap">
-        <div><dt>训练回合</dt><dd>471</dd></div>
-        <div><dt>决策步数</dt><dd>16,404</dd></div>
-        <div><dt>末 100 局击杀率</dt><dd>74<span>%</span></dd></div>
-        <div><dt>最快击杀用时</dt><dd>2.70<span> s</span></dd></div>
-      </dl>
-    </div>
+      <figcaption id="overview"><b>图 1.</b> 本地靶场与学习端的交互。策略根据画面选择动作，服务端状态用于标注和计分。图中为实际窗口截图的局部。</figcaption>
+    </figure>
 
-    <section class="wrap section" id="simulator" aria-labelledby="sim-title">
-      <div class="section-label"><b>01</b> Simulator</div>
-      <h2 id="sim-title">把 Apex 靶场接入训练循环</h2>
-      <p class="lead">每局从拾枪前开始计时。探路者面前放着一把喷火轻机枪，假人在随机横向位置出现，随后自由移动。智能体有 8 秒时间，打掉目标的 100 点护盾和 100 点生命。</p>
-      <div class="sim-grid">
-        <figure class="gallery" aria-label="本地靶场实测画面">
-          <div class="still"><img id="still" src="assets/close.webp" alt="探路者持枪近距离追踪移动靶" width="720" height="328"><span class="plate">靶场实拍</span></div>
-          <figcaption>
-            <span id="still-label" aria-live="polite">01 / 03　近距离追踪</span>
-            <button class="square" id="prev-still" type="button" aria-label="上一张靶场截图"><svg class="icon reverse"><use href="#arrow"/></svg></button>
-            <button class="square" id="next-still" type="button" aria-label="下一张靶场截图"><svg class="icon"><use href="#arrow"/></svg></button>
-          </figcaption>
-        </figure>
-        <ol class="protocol">
-          <li><h3>采集画面</h3><p>Windows 运行本地客户端和服务端。采集器从游戏窗口取帧，保留完整视野，缩至 384 × 216 后传给 Linux 训练端。</p></li>
-          <li><h3>选择动作</h3><p>冻结的 DINOv3 把画面编码成 14 × 24 的特征网格，每格 768 维。PPO 结合当前特征、相邻帧的特征差和视觉定位结果，同时决定移动、水平转向、俯仰和武器操作。</p></li>
-          <li><h3>执行与计分</h3><p>Windows 执行键鼠指令。服务端记录拾枪、伤害与死亡事件，核验攻击者和武器。拾枪和有效伤害有奖励，击杀额外得分，每过一秒扣一分。</p></li>
-        </ol>
-      </div>
-      <details class="method-note">
-        <summary>如何把一局游戏封装成训练环境？</summary>
-        <div><p><strong>reset：</strong>松开按键，清理上一局的目标和训练用枪，把角色放回起点，重新生成假人和拾取物。等画面和状态稳定后，记录服务端起始时间。</p><p><strong>step：</strong>提交一次键鼠操作，读取新画面、奖励和结束标志。相邻采样多间隔 150 或 200 毫秒。击杀事件有独立时间戳，超时则在首次观测到已满 8 秒时结束，所以失败局的记录用时可能略超 8 秒。</p></div>
-      </details>
-      <details class="method-note">
-        <summary>策略能看到哪些信息？</summary>
-        <div><p>推理时输入连续两帧的视觉特征。定位头估计目标在画面里的位置，以及拾枪、开火或换弹的时机。根据视野角和鼠标灵敏度，模型把预测位置换算成转向偏好，PPO 仍可调整动作。</p><p>回合结束后，训练端用服务端坐标和相机朝向标注已采集的画面，监督定位头。控制端用实际拾枪状态屏蔽误触近战和再次换枪。这个实验包含任务先验，尚未测量移除定位头或帧差的影响。</p></div>
-      </details>
+    <section id="abstract">
+      <h2 lang="en">Abstract</h2>
+      <p>训练游戏世界模型需要知道智能体看到了什么、执行了什么动作，以及环境随后发生了哪些变化。第一人称画面能记录一次开火，却很难单独说明子弹何时命中、造成多少伤害。我们将 Apex 的本地单人靶场封装成实时模拟器，分别读取游戏窗口和服务端实体状态，并记录动作提交与采样时间。研究者可以在正常游玩时连续采集状态，也可以用 <code>reset()</code> 和 <code>step()</code> 让策略反复执行同一项任务。我们用拾枪和射击移动靶的视觉 PPO 实验检验了这套接口。</p>
     </section>
 
-    <section id="replay" class="replay-band" aria-labelledby="replay-title">
-      <div class="wrap section">
-        <div class="section-label"><b>02</b> Episode replay</div>
-        <div class="section-heading"><h2 id="replay-title">回看每一次决策</h2><span class="data-note">俯视轨迹 · 服务端采样</span></div>
-        <p class="lead">选择任意一局，拖动时间轴查看双方走位、按键和目标状态。轨迹由平面坐标重建，虚线表示该局余下的路径。</p>
-        <p id="load-status" role="status">正在读取训练记录…</p>
-        <noscript>交互回放需要 JavaScript。<a href="assets/episodes.csv">下载回合统计</a></noscript>
-        <div class="replay-ui" hidden>
-          <div class="trial-nav">
-            <div class="pick"><button class="square" id="prev" aria-label="上一局"><svg class="icon reverse"><use href="#arrow"/></svg></button><label>第 <select id="episode" aria-label="选择回合"></select> 局</label><button class="square" id="next" aria-label="下一局"><svg class="icon"><use href="#arrow"/></svg></button></div>
-            <div class="presets" aria-label="精选回合"><button data-trial="398">最快击杀</button><button data-trial="255">长距离追击</button><button data-trial="192">差 3 点伤害</button></div>
-          </div>
-          <div class="board">
-            <div class="arena">
-              <div class="legend"><span>智能体</span><span>移动靶</span></div>
-              <svg viewBox="0 0 680 340" role="img" aria-label="双方相对出生点的移动轨迹，扇形表示智能体面朝方向" id="map">
-                <defs><linearGradient id="sight"><stop stop-color="#8fe5db" stop-opacity=".32"/><stop offset="1" stop-color="#8fe5db" stop-opacity="0"/></linearGradient></defs>
-                <path id="future-player" class="route ghost"/><path id="future-dummy" class="route ghost"/>
-                <path id="path-player" class="route player"/><path id="path-dummy" class="route dummy"/>
-                <g id="player"><path d="M0 0 100 -52V52Z" fill="url(#sight)"/><circle r="13"/><path d="m-4 -6 13 6 -13 6 2-6Z" fill="#8fe5db"/></g>
-                <g id="dummy"><circle r="11"/><circle r="5" fill="#ff7043"/><path id="dead" d="M-7 -7 7 7M-7 7 7-7" stroke-width="2.5" stroke="#ff7043"/></g>
-              </svg>
-              <span class="map-label" id="map-label"></span>
-            </div>
-            <div class="signals">
-              <div class="timer"><span>回合时间</span><output id="clock"></output></div>
-              <div class="vitals"><label>目标护盾 <output id="shield"></output></label><meter aria-label="目标护盾" max="100" id="shield-bar"></meter><label>目标生命 <output id="hp"></output></label><meter aria-label="目标生命" max="100" id="hp-bar"></meter></div>
-              <div class="sample"><span>弹匣余量</span><output id="ammo"></output></div>
-              <div class="active-keys"><span>采样按键</span><div id="keys"></div></div>
-            </div>
-          </div>
-          <div class="transport">
-            <button id="play" aria-label="播放回合"><svg class="icon"><use href="#triangle"/></svg></button>
-            <input type="range" id="timeline" aria-label="回合时间轴" min="0" step="1" value="0">
-            <output id="duration"></output>
-            <select id="speed" aria-label="播放速度"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option selected value="1">1×</option><option value="2">2×</option></select>
-          </div>
-          <p class="fine">位置和按键按采样时刻显示。击杀时间取自死亡回调，最后一个位置取自回调前的有效采样。扇形仅表示朝向。</p>
-        </div>
-      </div>
+    <section id="simulator">
+      <h2 lang="en">Building the Simulator</h2>
+      <h3>从本地靶场建立可重复的回合</h3>
+      <p>Windows 主机同时运行 R5C 客户端与本地服务端。启动控制服务时，我们从本地会话记录取得客户端进程，核验程序路径、进程创建时间和靶场路由，再通过服务端提供的 AgentLink 查询地图和玩家实体。训练场景只在单人靶场且玩家句柄与启动时一致的条件下运行。</p>
+      <p>每次调用 <a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/scene.py"><code>reset()</code></a>，服务端会移除上一局生成的假人、拾取物和训练用枪，保留玩家原有的武器。我们将角色送回固定起点，清零速度并恢复初始视角，然后在面前放置一把喷火轻机枪，随机改变假人的横向出生位置。假人随后由游戏内置 AI 控制。等玩家着地、拾取物就绪且假人生命与护盾恢复满值后，服务端开始计时。</p>
+      <h3>让训练端控制真实客户端</h3>
+      <p>Windows 主动建立到 Linux 训练端的 SSH 连接。每次 <a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/arena.py"><code>step(action)</code></a> 同时指定移动、水平转向、俯仰和武器操作。控制服务按游戏键位配置发送输入，将鼠标总位移分摊到动作持续期间。用户切走游戏窗口时，服务会松开按键并停止取帧。</p>
+      <p>游戏在模型推理时仍然运行。以这次实验为例，控制端提交一条持续 150 毫秒的指令，等待 45 毫秒后查询状态，再请求新画面。下一次决策有时会在当前指令结束前到达。我们保留指令编号、实际提交的按键和服务端时间，用相邻采样的时间差描述一次转移的长度。</p>
     </section>
 
-    <section class="wrap section" id="results" aria-labelledby="results-title">
-      <div class="section-label"><b>03</b> Training results</div>
-      <div class="section-heading"><h2 id="results-title">移动靶的击杀率如何变化？</h2><a class="text-link download" href="assets/episodes.csv" download><svg class="icon"><use href="#download"/></svg>下载回合数据 · CSV</a></div>
-      <p class="lead">这次视觉 PPO 续训共 471 局，467 局捡到枪，280 局在时限内击杀目标。成功回合的用时中位数为 4.15 秒。首 100 局击杀率为 46%，末 100 局达到 74%。</p>
-      <figure id="curve-figure" hidden>
-        <figcaption><strong>滚动击杀率</strong><output id="window-stat"></output></figcaption>
-        <div class="plot" id="plot">
-          <svg id="curve" role="img" aria-label="以连续 100 局为窗口的训练击杀率曲线"></svg>
-          <input id="window" type="range" aria-label="滚动窗口的最后一局" min="100" max="471" value="471">
-        </div>
-        <div class="plot-footer"><span>沿曲线移动，查看连续 100 局的表现。</span><a id="view-episode" class="text-link" href="#replay">回看第 471 局 <svg class="icon"><use href="#arrow"/></svg></a></div>
-      </figure>
-      <div class="results-notes">
-        <div><h3>时间花在哪里？</h3><p>16,404 步中，视觉编码耗时中位数为 1.97 ms。从窗口取帧到下一次键鼠指令提交，中位数为 55.60 ms，P95 为 81.78 ms。这段时间包含图像处理、两台主机间的通信和策略推理。</p></div>
-        <div><h3>如何解读这条曲线？</h3><p>模型从已有权重继续训练，每批完整回合结束后更新。出生区域、拾取物类型和目标数量固定。曲线反映一次训练过程，跨地图和新任务的表现仍需独立评估。</p></div>
-      </div>
+    <section id="collection">
+      <h2 lang="en">State Collection</h2>
+      <h3>独立读取画面和状态</h3>
+      <p><a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/client.py">Python 客户端</a>可以直接读取当前玩家的位置、速度、眼位、视角、着地状态、生命和护盾。下面的调用保留玩家当前操作。只研究移动轨迹时，单独调用 <code>state()</code> 即可。</p>
+      <pre aria-label="Python 只读采样示例"><code><span class="kw">from</span> client <span class="kw">import</span> Player
+
+<span class="kw">with</span> <span class="call">Player</span>() <span class="kw">as</span> player:
+    state = player.<span class="call">state</span>()
+    meta, jpeg = player.<span class="call">observation</span>()
+    <span class="call">print</span>(state[<span class="str">'time'</span>], state[<span class="str">'velocity'</span>])
+    <span class="call">print</span>(meta[<span class="str">'frame'</span>], meta[<span class="str">'captured_at_ns'</span>])</code></pre>
+      <p>视觉通道利用 Windows Graphics Capture 绑定游戏窗口。每个请求等待一张新帧，同一帧的同格式请求共享编码结果。采集器可以返回原分辨率 PNG、连续 MJPEG，或将整个视野缩放为 384 × 216 的 JPEG 供策略使用。状态查询和窗口取帧分别记录时间，两者可能对应不同的游戏时刻。</p>
+      <h3>从状态变化还原事件</h3>
+      <p>在训练回合中，<a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/scene.py"><code>Scene.sample()</code></a> 还会查询武器槽、剩余弹药、假人位置、护盾和生命。死亡回调单独记录事件时间、攻击者与伤害来源。只有当前玩家用指定武器在时限内击杀假人，回合才算成功。</p>
+      <p>例如，<a href="assets/example.jsonl" download>第 398 局的记录</a>中，死亡回调发生在第 2.70 秒，训练端拿到的下一条状态对应第 2.90 秒。用回调时间计分，可以避免把这 0.20 秒的采样间隔算进击杀用时。</p>
     </section>
 
-    <section class="model-band" id="world-model" aria-labelledby="model-title">
-      <div class="wrap section">
-        <div class="section-label"><b>04</b> Game world model <span class="proposal">研究设想</span></div>
-        <h2 id="model-title">如果晚一步开火，会发生什么？</h2>
-        <div class="model-grid">
-          <div class="question">
-            <p>第 398 局，智能体在 0.20 秒时拾枪，1.75 秒时首次观测到伤害，2.70 秒时击杀目标。同一局里，晚一步开火的结果无法直接观测。我们希望用前向模型预测这种差异。</p>
-            <div class="equation" role="math" aria-label="前向模型根据历史状态、动作和时间间隔，预测下一状态和事件"><span>F</span>(h<sub>t</sub>, a<sub>t</sub>, Δt) <b>→</b> ẑ<sub>t+1</sub>, ê<sub>t+1</sub></div>
-            <p class="fine">h 表示观测与动作历史，a 是候选操作，Δt 是时间间隔。模型预测下一步的视觉特征 z 和事件 e。</p>
-          </div>
-          <ol class="protocol">
-            <li><h3>为每次操作保存前后画面</h3><p>当前日志保留了动作和状态，未逐帧保存图像。训练视觉世界模型时，需要一起记录画面、相机朝向、指令执行时间和命中事件。长任务可加入人类示范，让模型看到搜索、绕行和撤退的完整过程。</p></li>
-            <li><h3>学习动作引起的变化</h3><p>编码连续画面，结合历史动作预测下一步特征、弹药消耗、目标可见性和伤害。用真实后续帧与事件监督预测，再逐步延长预测范围，检查误差如何累积。</p></li>
-            <li><h3>用预测选择下一步</h3><p>在隐空间比较开火、横移或换弹等候选序列，执行得分最高序列的第一步，收到新画面再规划。用留出的靶场场景检验命中预测，并在相同决策时限下与视觉 PPO 比较。</p></li>
-          </ol>
-        </div>
-      </div>
-    </section>
-    <section class="wrap refs" aria-label="延伸阅读">
-      <h2>延伸阅读</h2>
-      <a href="https://arxiv.org/abs/2301.04104">DreamerV3 <span>在想象中学习策略</span><svg class="icon"><use href="#external"/></svg></a>
-      <a href="https://www.tdmpc2.com/">TD-MPC2 <span>隐空间轨迹规划</span><svg class="icon"><use href="#external"/></svg></a>
-      <a href="https://openai.com/index/vpt/">VPT <span>从人类操作中学习</span><svg class="icon"><use href="#external"/></svg></a>
+    <section id="experiments">
+      <h2 lang="en">Experiments</h2>
+      <h3>视觉 PPO：拾枪并限时击杀移动靶</h3>
+      <p>我们要求智能体在 8 秒内拾取武器，击杀具有 100 点护盾和 100 点生命的移动假人。奖励鼓励拾取、有效伤害和击杀，并按实际耗时扣分。每回合最多执行 64 次决策。</p>
+      <p>冻结的 <a href="https://github.com/facebookresearch/dinov3">DINOv3 ViT-B/16</a> 将画面编码为 14 × 24 的特征网格。<a href="https://arxiv.org/abs/1707.06347">PPO</a> 使用当前特征和相邻两帧的特征差。视觉头根据画面估计目标位置和武器状态，为转向与开火提供初始偏好。我们在回合之间用服务端坐标监督视觉头。执行时，控制端根据拾枪状态屏蔽无效的武器操作。</p>
+      <p>在一次从已有权重继续训练的过程中，智能体完成了 471 局，其中 280 局在时限内击杀目标。前 100 局的击杀率为 <strong>46%</strong>，最后 100 局为 <strong>74%</strong>。这两个窗口来自同一次在线训练，尚未在独立场景中评估泛化能力。<a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/rl/train.py">训练代码</a>与<a href="assets/episodes.csv" download>回合记录</a>可用于复核实验设置和统计。</p>
+      <h3>世界模型：用动作预测下一次观测</h3>
+      <p>我们希望研究的问题是：给定过去几帧和一段操作，模型能否预测下一帧中目标的位置，以及弹药和护盾的变化？采样间隔随推理和通信时间波动，因此我们计划把实际经过的时间也作为输入，用后续画面和服务端事件监督预测。</p>
+      <p>在线实验可通过 <a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/rl/bridge.py"><code>listen()</code></a> 接入其他策略，直接接收 JPEG 和结构化状态。离线实验可用 <a href="https://github.com/whoisKIWIIZZZ/apex-world-model/blob/main/simulator/rl/task.py"><code>transitions()</code></a> 按回合读取动作前后的样本及奖励。上述 PPO 日志保留了状态和动作，未逐帧保存图像。新采集任务可开启 <code>R5C_RECORD=1</code> 保存前后帧。视觉世界模型尚未训练。</p>
     </section>
   </main>
-  <footer><div class="wrap"><p>独立研究项目 · 靶场画面与轨迹来自本地实验，封面为 AI 生成的概念插画。<br>Apex Legends 是 Electronic Arts 的商标。本项目与 EA、Respawn Entertainment 无隶属关系。</p><a href="#top" class="text-link">回到顶部 <svg class="icon reverse"><use href="#down"/></svg></a></div></footer>
+  <footer><p>独立研究项目。Apex Legends 是 Electronic Arts 的商标。本项目与 EA、Respawn Entertainment 无隶属关系。</p><a href="#top">回到顶部</a></footer>
 </body>
 </html>

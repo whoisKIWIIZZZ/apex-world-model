@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R5C · 靶场直播</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{background:#08090b;color:#f0f1f4;margin:0;height:100dvh;display:flex;flex-direction:column;font:14px system-ui,'PingFang SC',sans-serif}header,nav,.title,.stats,.status{display:flex;align-items:center}header{height:52px;background:#101215;padding:0 clamp(12px,2vw,28px);border-bottom:1px solid #23252b;gap:16px}.title{gap:11px;font-weight:550;letter-spacing:.05em}.logo{display:inline-block;width:20px;height:17px;transform:skew(-21deg);background:linear-gradient(to right,#ff584d 0 25%,transparent 25% 37%,#ff584d 37% 62%,transparent 62% 74%,#ff584d 74%)}strong{font:bold italic 17px Arial;letter-spacing:.06em}.status{font-size:12px;gap:7px;color:#b9bbc0}.status:before{content:'';width:7px;height:7px;border-radius:50%;background:#e2a649}.live .status:before{background:#68d49b;box-shadow:0 0 8px #68d49b55}.stats{margin-left:auto;color:#aab1bd;font:12px ui-monospace,monospace;gap:18px}nav{gap:6px}button,a{border:0;color:#cfd5de;display:grid;place-items:center;cursor:pointer;background:none;border-radius:6px;width:34px;height:34px}button:hover,a:hover,button:focus-visible,a:focus-visible{background:#2c3037;color:white}svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}main{flex:1;position:relative;min-height:0;background:black;display:grid;place-items:center;overflow:hidden}canvas{display:block;position:absolute;width:100%;height:100%;object-fit:contain}#notice{z-index:1;padding:13px 18px;border-radius:8px;background:#1a1d22;color:#e1e3e7}.live #notice,body:not(.live) canvas,body:not(.live) .stats span{display:none}main:fullscreen{width:100vw;height:100vh;cursor:none}@media(max-width:570px){.label,#size{display:none}header{gap:9px;height:46px}.title{gap:7px}.stats{gap:0}}
+</style>
+</head>
+<body>
+<header>
+  <div class="title"><span class="logo"></span><strong>R5C</strong><span class="label">靶场</span></div>
+  <div id="status" class="status">连接中</div>
+  <div class="stats"><span id="size"></span><span id="rate"></span></div>
+  <nav>
+    <a href="/frame.png" download title="保存原图" aria-label="保存原图"><svg viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="4"/></svg></a>
+    <button id="full" title="全屏（双击画面）" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg></button>
+  </nav>
+</header>
+<main><canvas aria-label="实时游戏画面"></canvas><div id="notice" role="status">正在连接靶场…</div></main>
+<script>
+const $ = s => document.querySelector(s);
+const screenArea = $('main'), canvas = $('canvas'), ctx = canvas.getContext('2d',{alpha:false});
+const toggle = () => document.fullscreenElement ? document.exitFullscreen() : screenArea.requestFullscreen();
+$('#full').onclick = screenArea.ondblclick = toggle;
+let last = performance.now(), count = 0, timer;
+function offline(text) {
+  document.body.classList.remove('live'); $('#status').textContent = '等待画面';
+  $('#notice').textContent = text; $('#rate').textContent = ''; count = 0; last = performance.now();
+}
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/live`);
+  const next = () => { if (ws.readyState === WebSocket.OPEN) ws.send('next'); };
+  ws.onopen = next;
+  ws.onclose = () => {clearTimeout(timer);offline('正在重新连接…');setTimeout(connect,1000)};
+  ws.onmessage = async ({data}) => {
+    clearTimeout(timer);
+    if (typeof data === 'string') {offline(data);next();return;}
+    try {
+      const image = await createImageBitmap(data);
+      if (canvas.width !== image.width || canvas.height !== image.height) {
+        canvas.width = image.width; canvas.height = image.height;
+        $('#size').textContent = `${image.width} × ${image.height}`;
+      }
+      ctx.drawImage(image,0,0); image.close();
+      if (!document.body.classList.contains('live')) {
+        document.body.classList.add('live'); $('#status').textContent = '直播中';last = performance.now();
+      }
+      const now = performance.now();count++;
+      if (now - last >= 1000) {$('#rate').textContent = `${Math.round(count * 1000 / (now - last))} FPS`;count=0;last=now;}
+      timer=setTimeout(()=>offline('等待游戏窗口更新'),2500);
+    } catch {offline('暂时无法解码画面');}
+    next();
+  };
+}
+connect();
+</script>
+</body>
+</html>

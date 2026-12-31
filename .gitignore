@@ -1,2 +1,10 @@
 .work/
 .DS_Store
+__pycache__/
+.venv/
+.pytest_cache/
+runs/
+*.auth
+*.pem
+.env
+.env.*
