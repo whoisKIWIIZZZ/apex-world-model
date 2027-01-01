@@ -65,25 +65,29 @@ class Ears(nn.Module):
 
 
 class Items(nn.Module):
-    """缺枪、缺子弹还是能打（看右下角弹药栏），以及该捡的东西在画面哪里。"""
+    """看右下角弹药栏判断缺枪 0、缺子弹 1、该换弹 2、能打 3，以及该捡的东西在画面哪里。
+
+    弹匣和备弹的数字各只有一两个 patch，所以保留每格的位置，不做平均。
+    """
 
     def __init__(self):
         super().__init__()
         c = GRID[2]
         self.heat = nn.Sequential(nn.Linear(c, 96), nn.GELU(), nn.Linear(96, 2))  # 枪、子弹
         self.sight = nn.Sequential(nn.Linear(c, 32), nn.GELU(), nn.Linear(32, 2))
-        self.stage = nn.Sequential(nn.Linear(2 * c, 64), nn.GELU(), nn.Linear(64, 3))
+        self.row, self.col = GRID[0] * 5 // 6, GRID[1] * 3 // 4
+        cells = (GRID[0] - self.row) * (GRID[1] - self.col)
+        self.digits = nn.Linear(c, 24)
+        self.hud = nn.Sequential(nn.GELU(), nn.Linear(24 * cells, 64), nn.GELU(), nn.Linear(64, 4))
         # 推理要捕获成 CUDA 图，期间不能从内存搬常量，所以先放在显存里。
         self.register_buffer("stages", torch.arange(3), persistent=False)
-        self.register_buffer("press", torch.tensor((0.0, -6.0, -6.0, -4.0)), persistent=False)
+        self.register_buffer("press", torch.tensor(((0.0, -6.0, -6.0, -4.0),) * 2 + ((-6.0, -6.0, 0.0, -4.0),) * 2), persistent=False)
         with torch.no_grad():  # 学会之前当作能打，不影响原来的策略
-            self.stage[-1].weight.mul_(0.1)
-            self.stage[-1].bias.copy_(torch.tensor((0.0, 0.0, 3.0)))
+            self.hud[-1].weight.mul_(0.1)
+            self.hud[-1].bias.copy_(torch.tensor((0.0, 0.0, 0.0, 3.0)))
 
     def status(self, grid):
-        k = SCALE
-        low = grid[:, 9 * k :, 15 * k :]
-        return self.stage(torch.cat((low.mean((1, 2)), low.amax((1, 2))), 1))
+        return self.hud(self.digits(grid[:, self.row :, self.col :]).flatten(1))
 
     def find(self, grid, kind):
         """第 kind 种东西的热图 (N, P) 和峰值处“看得见”的 logit。"""
@@ -93,9 +97,11 @@ class Items(nn.Module):
         return heat, self.sight(tokens[rows, heat.argmax(1)])[rows, kind, None]
 
     def loss(self, grid, truth):
-        """truth：u、v、看得见、阶段。"""
-        stage = truth[:, 3].long()
-        loss = nn.functional.cross_entropy(self.status(grid), stage)
+        """truth：u、v、看得见、阶段、方位、弹药栏类别。"""
+        stage, hud = truth[:, 3].long(), truth[:, 5].long()
+        # 缺子弹、该换弹都只占很短时间，各类按出现次数平衡。
+        rare = 1 / hud.bincount(minlength=4).clamp(min=4)[hud]
+        loss = (nn.functional.cross_entropy(self.status(grid), hud, reduction="none") * rare).sum() / rare.sum()
         rows = (stage < 2).nonzero()[:, 0]
         if len(rows):
             heat, sight = self.find(grid[rows], stage[rows])
@@ -163,14 +169,17 @@ class Agent(nn.Module):
             # 扳机网络的“开火”类已经训练过，与新的可见判断取大者。
             sight = torch.maximum(sight.sigmoid(), eyes[:, -3:-2].exp())
             grid = pairs[:, 1]
-            stage = self.items.status(grid).argmax(1)
+            hud = self.items.status(grid).argmax(1)
+            stage = hud.clamp(max=2)
             lacking = (stage < 2)[:, None]
             heat, found = self.items.find(grid, stage.clamp(max=1))
             found = found.sigmoid()
             right, down, _ = self.eyes.localizer.refine(heat, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom))
             steer = self.eyes.localizer.steer(right, down, (found > 0.5).float(), zoom, aim[:, 1:])
-            press = self.items.press.expand(len(steer), 4)
-            eyes = torch.cat((eyes[:, :-GUIDANCE], torch.where(lacking, torch.cat((steer, press), 1), eyes[:, -GUIDANCE:])), 1)
+            # 缺东西时准星朝物品；弹匣空了就按换弹；其余用原来的引导。
+            turning = torch.where(lacking, steer, eyes[:, -GUIDANCE:-4])
+            press = torch.where((hud < 3)[:, None], self.items.press[hud], eyes[:, -4:])
+            eyes = torch.cat((eyes[:, :-GUIDANCE], turning, press), 1)
             sight, yaw = torch.where(lacking, found, sight), torch.where(lacking, right, yaw)
             phase = (stage[:, None] == self.items.stages).to(sight.dtype)
             want = torch.cat((phase, lacking * found, lacking * found * right / 45), 1)
@@ -186,6 +195,9 @@ class Agent(nn.Module):
         """载入存档；动作头或输入比存档多时，多出的部分保持初始值。"""
         own, saved = self.state_dict(), torch.load(path, weights_only=True, map_location="cuda")
         for name, value in saved.items():
+            if name not in own:
+                print("存档里的", name, "已不再使用", flush=True)
+                continue
             part = own[name][tuple(slice(n) for n in value.shape)]
             if part.shape != value.shape:
                 raise ValueError(f"存档与网络不符：{name}")
@@ -407,7 +419,7 @@ class Trainer:
                 track["label"].append(label(s, focal, SCALE))
                 # 最后一项：该捡的东西在右边多少度（没有则为 0）。
                 aside = (view[1] - math.degrees(math.atan2(*(a - b for a, b in zip(s["item"][1::-1], s["eye"][1::-1])))) + 180) % 360 - 180
-                track["goods"].append((*goods(s, focal, SCALE), aside if s["there"] else 0.0))
+                track["goods"].append((*goods(s, focal, SCALE), aside if s["there"] else 0.0, s["stage"] if s["stage"] < 2 else 2 + (s["clip"] > 0)))
                 x, y = (a - b for a, b in zip(s["target"][:2], s["eye"][:2]))
                 yaw, far = math.radians(view[1]), max(1.0, math.hypot(x, y))
                 track["bearing"].append((
@@ -486,12 +498,13 @@ class Trainer:
 
     @torch.no_grad()
     def check_items(self, now, wares):
-        """训练该批之前测：阶段判断正确率（缺枪、缺子弹、能打），以及物品方向误差中位数（度）。"""
+        """训练该批之前测：弹药栏判断正确率（缺枪、缺子弹、该换弹、能打），以及物品方向误差中位数（度）。"""
         ids = torch.randperm(len(now), device="cuda")[:1024]
         grid, truth = self.bank[now[ids]].float(), wares[ids]
         stage = truth[:, 3].long()
-        right = self.agent.items.status(grid).argmax(1) == stage
-        scores = [right[stage == n].float().mean().item() if (stage == n).any() else -1.0 for n in range(3)]
+        hud = truth[:, 5].long()
+        right = self.agent.items.status(grid).argmax(1) == hud
+        scores = [right[hud == n].float().mean().item() if (hud == n).any() else -1.0 for n in range(4)]
         rows = ((stage < 2) & (truth[:, 2] > 0)).nonzero()[:, 0]
         if len(rows) < 10:
             return [*scores, -1.0]
