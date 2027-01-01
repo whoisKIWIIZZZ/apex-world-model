@@ -6,6 +6,8 @@ import random
 # 蓝色集装箱 x∈[-1270,-1040] y∈[1065,1160]，高 100；南侧是石堆，只能从北侧绕。
 SIDES = ((-960.0, 1110.0, 180.0), (-1350.0, 1110.0, 0.0))
 FLOOR = -81.0
+# 近距离出生：箱子北侧平地（x −1450…−950，y 1210…1380），双方直接可见。
+OPEN_CENTER, OPEN_GAP = (-1200.0, 1285.0), (180.0, 340.0)
 WEAPON = "mp_weapon_lmg"
 HEALTH, SHIELD = 100, 50
 RESERVE = 200
@@ -151,10 +153,20 @@ class DuelScene:
             )
         )
 
-    def reset(self, swap):
+    def spawns(self, near):
+        """两个出生点 (x, y, 朝向)。near 为真时在空地上随机距离相对。"""
+        if not near:
+            return SIDES
+        x, y = OPEN_CENTER
+        half = self.rng.uniform(*OPEN_GAP) / 2
+        x += self.rng.uniform(-50, 50)
+        return ((x + half, y, 180.0), (x - half, y, 0.0))
+
+    def reset(self, swap, near=False):
         bodies = []
+        sides = self.spawns(near)
         for i in range(2):
-            x, y, yaw = SIDES[i ^ swap]
+            x, y, yaw = sides[i ^ swap]
             bodies.append(
                 HOOK
                 + RESET.replace("X,Y", f"{x + self.rng.uniform(-15, 15):.1f},"

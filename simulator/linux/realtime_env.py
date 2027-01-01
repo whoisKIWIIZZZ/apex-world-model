@@ -1,0 +1,147 @@
+"""60 Hz 实时对战环境：按固定时钟取双方最新画面决策，不等服务端。
+
+服务端每秒只更新 20 次，由后台线程连续读取；伤害和胜负在读到时计入当时那一步。
+一名玩家的画面、动作和定位标签都按画面时刻对齐，标签在回合结束后插值得到。
+"""
+
+import os
+import threading
+import time
+
+from duel_env import ACTIONS, CHECK_EVERY, LIT, LocalDuel
+from duel_task import finished
+
+# 自己的位置由客户端预测，比服务端记录早约一个时钟。
+AHEAD = 0.05
+PERIOD = 1 / 60
+
+
+class Camera(threading.Thread):
+    """持续取一名玩家的最新画面并缩放，主循环取用时不必等待。"""
+
+    def __init__(self, client, size):
+        super().__init__(daemon=True)
+        self.client, self.size = client, size
+        self.last = self.error = None
+        self.start()
+
+    def run(self):
+        n = 0
+        while True:
+            try:
+                n, stamp, image = self.client.frames.read(n, size=self.size)
+                self.last, self.error = (n, stamp / 1e9, image), None
+            except Exception as exc:
+                self.error, n = exc, 0
+                time.sleep(0.2)
+
+
+class RealtimeDuel(LocalDuel):
+    spread = 1  # 每帧都有新动作，转动不再拆分
+
+    def __init__(self, folder, token, size, near=True):
+        super().__init__(folder, token)
+        self.size, self.near = size, near
+        self.cameras = [Camera(c, size) for c in self.clients]
+        self.due = 0.0
+        self.history, self.watcher, self.error = [], None, None
+        self.over = threading.Event()
+
+    def watch(self):
+        """回合内唯一访问服务端的线程。"""
+        lit = True
+        try:
+            while not self.over.is_set():
+                states = self.scene.read()
+                mark = time.monotonic()
+                for hand, s in zip(self.hands, states):
+                    hand.correct(mark, s["angles"])
+                    s["lit"] = states[0]["time"] - self.start < 0.5
+                self.history.append((mark, states))
+                if finished(self.start, states, 0):
+                    self.over.set()
+                elif lit and states[0]["time"] - self.start >= LIT:
+                    self.scene.highlight(False)
+                    lit = False
+        except Exception as exc:
+            self.error = exc
+            self.over.set()
+
+    def observe(self):
+        """等到下一个 1/60 秒；返回双方最新画面、画面时刻、该帧视角、是否为重复帧。"""
+        now = time.monotonic()
+        # 落后时从现在重新计时，不连续补步。
+        self.due = max(self.due + PERIOD, now)
+        time.sleep(self.due - now)
+        shots = [c.last for c in self.cameras]
+        for c, shot in zip(self.cameras, shots):
+            if c.error or shot is None or self.due - shot[1] > 1:
+                raise RuntimeError(f"客户端画面中断：{c.error}")
+        numbers, stamps, images = zip(*shots)
+        repeated = [n == old for n, old in zip(numbers, self.frames)]
+        self.frames = list(numbers)
+        views = [h.view(t) for h, t in zip(self.hands, stamps)]
+        return images, stamps, views, repeated
+
+    def reset(self):
+        if self.round % CHECK_EVERY == 0:
+            self.ensure_damage()
+            self.calibrate()
+        self.release()
+        self.round += 1
+        self.scene.reset(self.round % 2, self.near)
+        time.sleep(0.7)
+        self.scene.highlight(True)
+        time.sleep(0.35)
+        states = self.scene.read()
+        for hand, s in zip(self.hands, states):
+            if not s["alive"] or s["hits"] or s["clip"] <= 0:
+                raise RuntimeError(f"对战初始状态异常：{s}")
+            s["lit"] = True
+            hand.anchor(s["angles"])
+        self.start = states[0]["time"]
+        self.history = [(time.monotonic(), states)]
+        self.over.clear()
+        self.watcher = threading.Thread(target=self.watch, daemon=True)
+        self.watcher.start()
+        self.due = time.monotonic()
+
+    def act(self, actions):
+        for hand, action in zip(self.hands, actions):
+            move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
+            hand.set((*move, key), dx, dy)
+
+    def finish(self):
+        self.over.set()
+        self.watcher.join()
+        self.release()
+        if self.error:
+            raise self.error
+
+
+def moment(history, t, i):
+    """时刻 t 玩家 i 的状态；位置在相邻两次服务端读数之间线性插值。"""
+    k = 1
+    while k < len(history) - 1 and history[k][0] < t:
+        k += 1
+    (t0, a), (t1, b) = history[k - 1], history[min(k, len(history) - 1)]
+    w = min(1.0, max(0.0, (t - t0) / (t1 - t0))) if t1 > t0 else 0.0
+    old, new = a[i], b[i]
+    near = dict(new if w > 0.5 else old)
+    for key in ("target", "eye"):
+        near[key] = [p + w * (q - p) for p, q in zip(old[key], new[key])]
+    return near
+
+
+def frame_state(history, t, i, view):
+    """一帧画面对应的状态：对手位置取画面时刻，自己的眼睛取稍后的预测位置。"""
+    s = moment(history, t, i)
+    s["eye"] = moment(history, t + AHEAD, i)["eye"]
+    s["view"] = view
+    return s
+
+
+def connect(size, near=True):
+    return RealtimeDuel(
+        os.environ["R5C_FRAMES"], os.environ["R5C_TOKEN"], size, near
+    )

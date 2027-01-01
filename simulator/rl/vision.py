@@ -12,15 +12,22 @@ from torch import nn
 
 from actions import DX, DY, TRIGGERS
 
-GRID = (14, 24, 768)
+# 输入画面宽度：384（默认）或 768。高分辨率下远处的人才有几个 patch 高。
+SCALE = int(os.environ.get("R5C_SCALE", 1))
+WIDTH, HEIGHT = 384 * SCALE, 216 * SCALE
+PAD = -HEIGHT % 16 // 2  # 上下各补几行，凑成 patch 的整数倍
+GRID = ((HEIGHT + 2 * PAD) // 16, WIDTH // 16, 768)
 GUIDANCE = len(DX) + len(DY) + len(TRIGGERS)
 # 该客户端 cl_fovScale=1.66，基准水平 FOV 70°、4:3，按 16:9 画面换算。
 # R5C_FOCAL 可按客户端日志 LOCAL_VIEW 的 fov 覆盖：144 / tan(fov / 2)。
-FOCAL = float(
+FOCAL = SCALE * float(
     os.environ.get("R5C_FOCAL", 144 / np.tan(np.deg2rad(70 * 1.66 / 2)))
 )
 # 每个鼠标计数对应的角度。步长短于 150 ms 时用 R5C_TURN 缩小，保持角速度不变。
-DEGREES = 0.0374 * float(os.environ.get("R5C_TURN", 1))
+TURN = float(os.environ.get("R5C_TURN", 1))
+DEGREES = 0.0374 * TURN
+# 每步修正多少瞄准误差。画面延迟超过一步时取小于 1，否则会来回过冲。
+GAIN = float(os.environ.get("R5C_GAIN", 1))
 
 
 class Localization(nn.Module):
@@ -42,8 +49,9 @@ class Localization(nn.Module):
     def forward(self, grid):
         logits = self.heatmap(grid).flatten(1)
         # 屏幕中央的拾取提示、右下角手持武器与弹药栏。
-        center = grid[:, 5:9, 9:16].mean((1, 2))
-        hud = grid[:, 9:, 15:].mean((1, 2))
+        k = SCALE
+        center = grid[:, 5 * k : 9 * k, 9 * k : 16 * k].mean((1, 2))
+        hud = grid[:, 9 * k :, 15 * k :].mean((1, 2))
         status = self.inventory(torch.cat((center, hud), dim=1))
         return logits, status
 
@@ -78,8 +86,8 @@ class Localization(nn.Module):
         def prior(error, bins):
             # 一步转不到位时选最大的一档。
             limit = bins.abs().max()
-            mean = (error * confidence * ready).clamp(-limit, limit)
-            width = 1.25 + 0.20 * mean.abs()
+            mean = (GAIN * error * confidence * ready).clamp(-limit, limit)
+            width = 1.25 * TURN + 0.20 * mean.abs()
             return -((bins - mean) / width).square().clamp(max=7)
 
         trigger = torch.cat(
@@ -104,7 +112,7 @@ class Encoder:
             "vit_base_patch16_dinov3_qkvb",
             pretrained=False,
             num_classes=0,
-            img_size=(224, 384),
+            img_size=(GRID[0] * 16, WIDTH),
             dynamic_img_size=False,
         )
         state = torch.load(
@@ -115,7 +123,10 @@ class Encoder:
         cfg = net.pretrained_cfg
         self.mean = torch.tensor(cfg["mean"], device="cuda") * 255
         self.scale = 1 / (torch.tensor(cfg["std"], device="cuda") * 255)
-        self.rgb = torch.empty((224, 384, 3), device="cuda", dtype=torch.uint8)
+        self.rgb = torch.empty(
+            (GRID[0] * 16, WIDTH, 3), device="cuda", dtype=torch.uint8
+        )
+        self.pair = None
         self.graph = None
         print("DINOv3-B/16", weights, "BF16 grid", GRID, flush=True)
 
@@ -131,17 +142,19 @@ class Encoder:
         image = cv2.imdecode(
             np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR_RGB
         )
-        if image is None or image.shape != (216, 384, 3):
-            raise ValueError("需要 384×216 的完整靶场画面")
+        if image is None or image.shape != (HEIGHT, WIDTH, 3):
+            raise ValueError("画面尺寸与 R5C_SCALE 不符")
         decoded = time.perf_counter()
         grid, elapsed = self.encode_image(image)
         return grid, round((decoded - start) * 1000, 3), elapsed
 
     @torch.inference_mode()
     def encode_image(self, image):
-        """216×384×3 的 RGB 数组 → patch 特征和耗时（毫秒）。"""
+        """HEIGHT×WIDTH×3 的 RGB 数组 → patch 特征和耗时（毫秒）。"""
         # 补足 patch 倍数，保留 16:9 视野和物体比例。
-        image = cv2.copyMakeBorder(image, 4, 4, 0, 0, cv2.BORDER_REPLICATE)
+        image = cv2.copyMakeBorder(
+            image, PAD, PAD, 0, 0, cv2.BORDER_REPLICATE
+        )
         decoded = time.perf_counter()
         self.rgb.copy_(torch.from_numpy(image))
         if self.graph is None:
@@ -159,6 +172,36 @@ class Encoder:
         grid = self.output.cpu().numpy()
         elapsed = (time.perf_counter() - decoded) * 1000
         return grid, round(elapsed, 3)
+
+    @torch.no_grad()  # inference_mode 下捕获的图会妨碍之后再捕获别的图
+    def encode_pair(self, images):
+        """两名玩家的画面一次编码，结果留在显存，下次调用会被覆盖。"""
+        if self.pair is None:
+            shape = (2, *self.rgb.shape)
+            self.pair = torch.empty(shape, device="cuda", dtype=torch.uint8)
+            self.host = torch.empty(shape, dtype=torch.uint8).pin_memory()
+
+            def run():
+                x = ((self.pair - self.mean) * self.scale).to(torch.bfloat16)
+                tokens = self.net.forward_features(x.permute(0, 3, 1, 2))
+                return tokens[:, self.net.num_prefix_tokens :].reshape(
+                    2, *GRID
+                )
+
+            for _ in range(3):
+                run()
+            torch.cuda.synchronize()
+            self.pair_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.pair_graph):
+                self.pair_output = run()
+        for i, image in enumerate(images):
+            self.host[i, PAD : PAD + HEIGHT] = torch.from_numpy(image)
+            if PAD:
+                self.host[i, :PAD] = self.host[i, PAD]
+                self.host[i, -PAD:] = self.host[i, -PAD - 1]
+        self.pair.copy_(self.host, non_blocking=True)
+        self.pair_graph.replay()
+        return self.pair_output
 
 
 class MotionGrid(BaseFeaturesExtractor):

@@ -39,9 +39,9 @@ CHECK_EVERY = 40
 class Hands(threading.Thread):
     """一个客户端的键鼠线程：持续发送当前按键，并逐帧送出剩余转动。"""
 
-    def __init__(self, client):
+    def __init__(self, client, spread=SPREAD):
         super().__init__(daemon=True)
-        self.client = client
+        self.client, self.spread = client, spread
         self.lock = threading.Lock()
         self.keys, self.moves, self.error = [], [], None
         self.sent = 0
@@ -58,7 +58,7 @@ class Hands(threading.Thread):
             raise RuntimeError(f"输入中断：{self.error}")
         dx, dy = round(dx * COUNTS), round(dy * COUNTS)
         parts = []
-        for left in range(SPREAD, 0, -1):
+        for left in range(self.spread, 0, -1):
             x, y = round(dx / left), round(dy / left)
             parts.append((x, y))
             dx, dy = dx - x, dy - y
@@ -123,6 +123,8 @@ class Hands(threading.Thread):
 
 
 class LocalDuel:
+    spread = SPREAD
+
     def __init__(self, folder, token):
         query = AgentLink(Path(folder) / "server.sock", token)
         names = players(query)
@@ -133,7 +135,7 @@ class LocalDuel:
         self.leader = names[0]
         self.scene = DuelScene(query, names)
         self.clients = [Client(folder, n) for n in (1, 2)]
-        self.hands = [Hands(c) for c in self.clients]
+        self.hands = [Hands(c, self.spread) for c in self.clients]
         self.round, self.done = 0, True
         self.frames = [0, 0]
 

@@ -41,8 +41,10 @@ def outcome(old, new, done, seen):
     return rewards
 
 
-def label(s, focal):
+def label(s, focal, scale=1):
     """(u, v, 对手是否在画面内, 扳机类别)。只用于训练定位头，策略执行时不可见。
+
+    focal 和 u、v 以输入画面的像素计；scale 是画面宽度除以 384。
 
     扳机类别沿用原网络的三类：0 看不到对手（不开火），1 开火，2 空弹匣换弹。
     """
@@ -57,7 +59,7 @@ def label(s, focal):
     if depth < 15:
         return (0.0, 0.0, False, 0 if s["clip"] else 2)
     u, v = right * focal / depth, down * focal / depth
-    inside = abs(u) < 187 and abs(v) < 101
+    inside = abs(u) < 187 * scale and abs(v) < 101 * scale
     # 开局高亮时隔墙也能看到轮廓：用于学习定位，但不算可以射击。
     shown = inside and (s["visible"] or s.get("lit", False))
     fire = inside and s["visible"]
