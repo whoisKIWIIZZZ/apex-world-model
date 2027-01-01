@@ -1,3 +1,4 @@
+import math
 import sys
 import threading
 import types
@@ -8,10 +9,11 @@ ROOT = Path(__file__).parents[1]
 sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "linux"), str(ROOT)]
 import numpy as np  # noqa: E402
 from duel_env import COUNT_DEGREES, COUNTS, Hands  # noqa: E402
+from duel_task import bearing  # noqa: E402
 from realtime_env import BANDS, SEEK, SEEK_HOLD, WINDOW, RealtimeDuel, frame_state, moment, spectrum  # noqa: E402
 
 from seek import Memory  # noqa: E402
-from duel_scene import SIDES, DuelScene  # noqa: E402
+from duel_scene import SIDES, SITES, DuelScene  # noqa: E402
 
 
 class RealtimeTest(unittest.TestCase):
@@ -43,6 +45,19 @@ class RealtimeTest(unittest.TestCase):
         right, down = hand.pending(1.04)  # 第一次转动已显示，第二次还没有
         self.assertAlmostEqual(right, 3 + 10 * COUNT_DEGREES)
         self.assertAlmostEqual(down, 0)
+
+    def test_drill_sites_face_each_other_on_known_ground(self):
+        scene = DuelScene(None, ("a", "b"))
+        for site, (xs, ys) in SITES.items():
+            for _ in range(100):
+                a, b = scene.scatter(site)
+                self.assertGreaterEqual(math.dist(a[:2], b[:2]), 170)
+                for x, y, _ in (a, b):
+                    self.assertTrue(xs[0] <= x <= xs[1] and ys[0] <= y <= ys[1])
+                    # 不在箱体内（留出身体半径）
+                    self.assertFalse(-1286 < x < -1024 and 1049 < y < 1176)
+                see = dict(eye=a[:2], target=b[:2], angles=(0, a[2], 0))
+                self.assertAlmostEqual(bearing(see), 0, places=4)
 
     def test_big_turn_reaches_the_chosen_angle(self):
         sent = []

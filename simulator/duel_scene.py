@@ -1,12 +1,19 @@
 """双人对战的服务端部分：出生点、武器、友军伤害、胜负判定、视角控制。"""
 
 import json
+import math
 import random
 
 # 蓝色集装箱 x∈[-1270,-1040] y∈[1065,1160]，高 100；南侧是石堆，只能从北侧绕。
 SIDES = ((-960.0, 1110.0, 180.0), (-1350.0, 1110.0, 0.0))
 FLOOR = -81.0
 # 近距离出生：箱子北侧平地（x −1450…−950，y 1210…1380），双方直接可见。
+# 转身练习的场地：(x 范围, y 范围)，都是走得到的平地；朝向和背景各不相同。
+SITES = dict(
+    north=((-1440.0, -960.0), (1215.0, 1360.0)),
+    west=((-1410.0, -1360.0), (1000.0, 1330.0)),
+    east=((-985.0, -935.0), (970.0, 1300.0)),
+)
 OPEN_CENTER, OPEN_GAP = (-1200.0, 1285.0), (240.0, 340.0)
 # R99、一倍镜、紫色弹夹（27 发）；紫甲 100 护盾。
 WEAPON = "mp_weapon_r97"
@@ -171,16 +178,29 @@ class DuelScene:
             for a, (bx, by, yaw) in zip((x + half, x - half), SIDES)
         )
 
-    def reset(self, swap, hidden=1.0, facing=(0.0, 25.0)):
-        """facing：出生朝向偏离对手的角度范围（度），左右随机。"""
+    def scatter(self, site):
+        """在练习场地里随机取两个相距 170 以上的点，默认互相面对。"""
+        while True:
+            a, b = (tuple(self.rng.uniform(*r) for r in SITES[site]) for _ in range(2))
+            if math.dist(a, b) >= 170:
+                break
+        yaw = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+        return ((*a, yaw), (*b, yaw + 180))
+
+    def reset(self, swap, hidden=1.0, facing=(0.0, 25.0), site=None):
+        """facing：出生朝向偏离对手的角度范围（度），左右随机。
+
+        site 给出时在该练习场地随机出生，不看 hidden。
+        """
         bodies = []
-        sides = self.spawns(hidden)
+        sides = self.scatter(site) if site else self.spawns(hidden)
+        jitter = 0 if site else 1
         for i in range(2):
             x, y, yaw = sides[i ^ swap]
             bodies.append(
                 HOOK
-                + RESET.replace("X,Y", f"{x + self.rng.uniform(-15, 15):.1f},"
-                                f"{y + self.rng.uniform(-30, 30) * hidden:.1f}")
+                + RESET.replace("X,Y", f"{x + self.rng.uniform(-15, 15) * jitter:.1f},"
+                                f"{y + self.rng.uniform(-30, 30) * hidden * jitter:.1f}")
                 .replace("RESERVE", str(RESERVE))
                 .replace("FLOOR", str(FLOOR))
                 .replace("YAW", f"{yaw + self.rng.choice((-1, 1)) * self.rng.uniform(*facing):.1f}")

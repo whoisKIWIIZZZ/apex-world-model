@@ -27,7 +27,7 @@ from vision import ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Enco
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
 from realtime_env import BANDS, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
-from duel_scene import HEALTH, SHIELD  # noqa: E402
+from duel_scene import HEALTH, SHIELD, SITES  # noqa: E402
 from seek import Memory  # noqa: E402
 
 TOTAL = int(os.environ.get("R5C_TOTAL", 1_000_000))
@@ -225,14 +225,17 @@ class Trainer:
         side 不为 None 时只有该方用当前策略，另一方用初始策略。
         """
         env, bank = self.env, self.bank
-        drill = self.drilling or (side is None and self.rng.random() < DRILL_SHARE)
+        drill = self.drilling or (side is None and (self.updates == 0 or self.rng.random() < DRILL_SHARE))  # 首批全为练习场地，更新前先测旧模型
+        site = None
         if drill:
+            # 场地随机，避免只在一个位置、一个方向上学会转身。
+            site = str(self.rng.choice(list(SITES)))
             turn = 180.0 if side is not None or not self.drilling else self.turn
             hidden, spread = 0.0, (max(0.0, turn - 60), turn)
         else:
             hidden = 1.0 if side is not None else self.rng.uniform(max(0.0, self.level - 0.3), self.level)
-            spread = (0.0, 25.0)
-        env.reset(hidden, spread)
+            spread = (0.0, 60.0)
+        env.reset(hidden, spread, site)
         minds = [Memory(), Memory()]
         used, seen, k = 1, [False, False], 0
         held = np.zeros((2, 6), int)
@@ -340,7 +343,7 @@ class Trainer:
             self.level = min(1.0, max(0.1, self.level + 0.04 * (max(s["taken"] for s in final) / LIFE - 0.6)))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:], [50, 95])]
         metrics = dict(
-            round=self.round, drill=drill, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
+            round=self.round, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
             spin=spin, hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
             elapsed=round(final[0]["time"] - env.start, 2),
             hz=round(k / (final[0]["time"] - env.start), 1),

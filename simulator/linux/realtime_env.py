@@ -109,13 +109,13 @@ class RealtimeDuel(LocalDuel):
         sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
         return images, stamps, views, aims, sounds, repeated
 
-    def reset(self, hidden=1.0, facing=(0.0, 25.0)):
+    def reset(self, hidden=1.0, facing=(0.0, 25.0), site=None):
         if self.round % CHECK_EVERY == 0:
             self.ensure_damage()
             self.calibrate()
         self.release()
         self.round += 1
-        self.scene.reset(self.round % 2, hidden, facing)
+        self.scene.reset(self.round % 2, hidden, facing, site)
         time.sleep(0.7)
         self.scene.highlight(True)
         time.sleep(0.35)
