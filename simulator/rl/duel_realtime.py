@@ -22,7 +22,7 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from duel_task import STEADY, ACTIONS, ending, facing, label, outcome, winner
+from duel_task import STEADY, ACTIONS, ending, facing, goods, label, looted, outcome, winner
 from vision import ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Encoder, MotionGrid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
@@ -41,6 +41,9 @@ HEARD = 30  # 听最近 30 步（0.5 秒）
 BACK = 3  # 运动特征与 3 帧（50 ms）前的画面比较
 CAPACITY = 7000  # 一批最多保存的画面数，约 14 GB 显存
 BATCH_FRAMES = 4000
+LONGEST = 2600  # 一回合最多的画面数（捡枪任务 20 秒）
+LOOT_SHARE = float(os.environ.get("R5C_LOOT", 0))  # 空手出生、自己捡枪和子弹的回合比例
+SPRINT = ACTIONS[0].index(("forward", "sprint"))
 GAMMA, LAMBDA = 0.999, 0.993
 LIFE = HEALTH + SHIELD
 
@@ -61,6 +64,48 @@ class Ears(nn.Module):
         return self.net(sound.transpose(1, 2))
 
 
+class Items(nn.Module):
+    """缺枪、缺子弹还是能打（看右下角弹药栏），以及该捡的东西在画面哪里。"""
+
+    def __init__(self):
+        super().__init__()
+        c = GRID[2]
+        self.heat = nn.Sequential(nn.Linear(c, 96), nn.GELU(), nn.Linear(96, 2))  # 枪、子弹
+        self.sight = nn.Sequential(nn.Linear(c, 32), nn.GELU(), nn.Linear(32, 2))
+        self.stage = nn.Sequential(nn.Linear(2 * c, 64), nn.GELU(), nn.Linear(64, 3))
+        # 推理要捕获成 CUDA 图，期间不能从内存搬常量，所以先放在显存里。
+        self.register_buffer("stages", torch.arange(3), persistent=False)
+        self.register_buffer("press", torch.tensor((0.0, -6.0, -6.0, -4.0)), persistent=False)
+        with torch.no_grad():  # 学会之前当作能打，不影响原来的策略
+            self.stage[-1].weight.mul_(0.1)
+            self.stage[-1].bias.copy_(torch.tensor((0.0, 0.0, 3.0)))
+
+    def status(self, grid):
+        k = SCALE
+        low = grid[:, 9 * k :, 15 * k :]
+        return self.stage(torch.cat((low.mean((1, 2)), low.amax((1, 2))), 1))
+
+    def find(self, grid, kind):
+        """第 kind 种东西的热图 (N, P) 和峰值处“看得见”的 logit。"""
+        rows = torch.arange(len(grid), device=grid.device)
+        tokens = grid.flatten(1, 2)
+        heat = self.heat(tokens)[rows, :, kind]
+        return heat, self.sight(tokens[rows, heat.argmax(1)])[rows, kind, None]
+
+    def loss(self, grid, truth):
+        """truth：u、v、看得见、阶段。"""
+        stage = truth[:, 3].long()
+        loss = nn.functional.cross_entropy(self.status(grid), stage)
+        rows = (stage < 2).nonzero()[:, 0]
+        if len(rows):
+            heat, sight = self.find(grid[rows], stage[rows])
+            goal, shown = truth[rows, :2], truth[rows, 2]
+            near = (-(self.centers - goal[:, None]).square().sum(-1) / (2 * 8.0**2)).softmax(-1)
+            loss = loss + (nn.functional.cross_entropy(heat, near, reduction="none") * shown).mean()
+            loss = loss + nn.functional.binary_cross_entropy_with_logits(sight[:, 0], shown)
+        return loss
+
+
 class Agent(nn.Module):
     def __init__(self):
         super().__init__()
@@ -68,12 +113,15 @@ class Agent(nn.Module):
         self.eyes = MotionGrid(space)
         self.ears = Ears()
         # 顺序：运动、视觉引导（与旧存档一致），然后开镜偏好、开镜程度、听觉。
-        size = self.eyes.features_dim + 2 + 64 + 3
+        # 最后五项与捡装备有关：三个阶段、该捡的东西是否看得见、它在多右边。
+        size = self.eyes.features_dim + 2 + 64 + 3 + 5
+        self.items = Items()
+        self.items.register_buffer("centers", self.eyes.localizer.centers.clone(), persistent=False)
         self.actor = nn.Linear(size, sum(ACTED))
         # 对手是否在画面里：只看热图峰值处的特征。
         self.sight = nn.Sequential(nn.Linear(GRID[2], 32), nn.GELU(), nn.Linear(32, 1))
         # 往哪边大转身：声音、记忆、是否看得见。
-        self.seek = nn.Sequential(nn.Linear(64 + 3 + MEMORY + 1, 64), nn.Tanh(), nn.Linear(64, len(SEEK)))
+        self.seek = nn.Sequential(nn.Linear(64 + 3 + MEMORY + 1 + 3, 64), nn.Tanh(), nn.Linear(64, len(SEEK)))
         self.critic = nn.Sequential(nn.Linear(size, 128), nn.Tanh(), nn.Linear(128, 1))
         with torch.no_grad():
             nn.init.orthogonal_(self.actor.weight, 0.01)
@@ -85,6 +133,12 @@ class Agent(nn.Module):
             self.actor.weight[-1, seen] = 1.0
             self.seek[-1].weight.mul_(0.1)
             self.seek[-1].bias.zero_()[0] = 1.0
+        self.prime()
+
+    @torch.no_grad()
+    def prime(self):
+        """看得见要捡的东西时，初始偏好是冲过去。"""
+        self.actor.weight[SPRINT, -2] = 4.0
 
     def look(self, grid, zoom):
         """(看得见的概率的 logit, 水平方向)。"""
@@ -95,7 +149,9 @@ class Agent(nn.Module):
         return self.sight(token), eyes.point(grid, focal)[0]
 
     def evaluate(self, pairs, sound, aim, memory):
-        """全部动作头的 logits、价值、看得见的概率、水平方向（度）。
+        """全部动作头的 logits、价值、看得见目标的概率、目标水平方向（度）、阶段。
+
+        目标是对手；自己判断缺枪或缺子弹时，目标换成要捡的东西，准星、大转身都跟着换。
 
         aim：每幅画面的开镜程度、未显示的右转和下转（度）；memory 见 Memory。
         """
@@ -106,13 +162,25 @@ class Agent(nn.Module):
             sight, yaw = self.look(pairs[:, 1], zoom)
             # 扳机网络的“开火”类已经训练过，与新的可见判断取大者。
             sight = torch.maximum(sight.sigmoid(), eyes[:, -3:-2].exp())
+            grid = pairs[:, 1]
+            stage = self.items.status(grid).argmax(1)
+            lacking = (stage < 2)[:, None]
+            heat, found = self.items.find(grid, stage.clamp(max=1))
+            found = found.sigmoid()
+            right, down, _ = self.eyes.localizer.refine(heat, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom))
+            steer = self.eyes.localizer.steer(right, down, (found > 0.5).float(), zoom, aim[:, 1:])
+            press = self.items.press.expand(len(steer), 4)
+            eyes = torch.cat((eyes[:, :-GUIDANCE], torch.where(lacking, torch.cat((steer, press), 1), eyes[:, -GUIDANCE:])), 1)
+            sight, yaw = torch.where(lacking, found, sight), torch.where(lacking, right, yaw)
+            phase = (stage[:, None] == self.items.stages).to(sight.dtype)
+            want = torch.cat((phase, lacking * found, lacking * found * right / 45), 1)
         # 扳机偏好里“开火”比“看不到人”高多少，就多倾向开镜。
         ready = (eyes[:, -3:-2] - eyes[:, -4:-3]).clamp(-3, 3)
         ears = self.ears(sound)
         where = self.ears.where(ears).detach()
-        x = torch.cat((eyes, ready, zoom, ears, where), 1)
-        seek = self.seek(torch.cat((ears, where, memory, sight), 1))
-        return torch.cat((self.actor(x), seek), 1), self.critic(x), sight, yaw
+        x = torch.cat((eyes, ready, zoom, ears, where, want), 1)
+        seek = self.seek(torch.cat((ears, where, memory, sight, phase), 1))
+        return torch.cat((self.actor(x), seek), 1), self.critic(x), sight, yaw, stage[:, None].to(sight.dtype)
 
     def restore(self, path):
         """载入存档；动作头或输入比存档多时，多出的部分保持初始值。"""
@@ -121,13 +189,15 @@ class Agent(nn.Module):
             part = own[name][tuple(slice(n) for n in value.shape)]
             if part.shape != value.shape:
                 raise ValueError(f"存档与网络不符：{name}")
-            if name in ("actor.weight", "critic.0.weight"):
+            if name in ("actor.weight", "critic.0.weight", "seek.0.weight"):
                 own[name][: len(value)] = 0
             part.copy_(value)
+        if "items.heat.0.weight" not in saved:
+            self.prime()
         print("restored", path, "新增", sorted(own.keys() - saved.keys()), flush=True)
 
     def forward(self, pairs, sound, aim, memory, allowed):
-        logits, value, _, _ = self.evaluate(pairs, sound, aim, memory)
+        logits, value, *_ = self.evaluate(pairs, sound, aim, memory)
         acted, seek = logits.split([sum(ACTED), len(SEEK)], 1)
         logits = torch.cat((acted, seek.masked_fill(~allowed, -1e9)), 1)
         return [Categorical(logits=l) for l in logits.split(HEADS, 1)], value[:, 0]
@@ -217,6 +287,7 @@ class Trainer:
         self.drilling = os.environ.get("R5C_DRILL", "1") == "1"
         self.turn = float(os.environ.get("R5C_ANGLE", 60))
         self.faced = deque(maxlen=40)
+        self.stash = float(os.environ.get("R5C_STASH", 0))  # 捡枪任务的难度：东西离得多远、多偏
 
     @torch.no_grad()
     def play(self, side=None, base=0):
@@ -225,9 +296,13 @@ class Trainer:
         side 不为 None 时只有该方用当前策略，另一方用初始策略。
         """
         env, bank = self.env, self.bank
-        drill = self.drilling or (side is None and (self.updates == 0 or self.rng.random() < DRILL_SHARE))  # 首批全为练习场地，更新前先测旧模型
+        loot = side is None and self.rng.random() < LOOT_SHARE
+        # 首批全为练习场地，更新前先测旧模型
+        drill = not loot and (self.drilling or (side is None and ((self.updates == 0 and not LOOT_SHARE) or self.rng.random() < DRILL_SHARE)))
         site = None
-        if drill:
+        if loot:
+            hidden, spread, site = 0.0, (0.0, 0.0), "hall"
+        elif drill:
             # 场地随机，避免只在一个位置、一个方向上学会转身。
             site = str(self.rng.choice(list(SITES)))
             turn = 180.0 if side is not None or not self.drilling else self.turn
@@ -235,8 +310,12 @@ class Trainer:
         else:
             hidden = 1.0 if side is not None else self.rng.uniform(max(0.0, self.level - 0.3), self.level)
             spread = (0.0, 60.0)
-        env.reset(hidden, spread, site)
+        if loot:
+            env.reset(loot=self.stash)
+        else:
+            env.reset(hidden, spread, site)
         minds = [Memory(), Memory()]
+        phase, changed = [None, None], [0, 0]
         used, seen, k = 1, [False, False], 0
         held = np.zeros((2, 6), int)
         heard = np.zeros((2, HEARD, 2 * BANDS), np.float32)
@@ -254,6 +333,8 @@ class Trainer:
                 gained = [0.0, 0.0]
                 for (_, a), (_, b) in zip(fresh, fresh[1:]):
                     for i, r in enumerate(outcome(a, b, False, seen)):
+                        gained[i] += r
+                    for i, r in enumerate(looted(a, b) if loot else ()):
                         gained[i] += r
                 for i in range(2):
                     tracks[i]["reward"].append(gained[i])
@@ -275,17 +356,23 @@ class Trainer:
                     for i in range(2)
                 ])  # fmt: skip
             out = out.float().cpu().numpy().astype(np.float64)
-            sees = out[:, -2] > 0.5
+            out, (value, sight, yaw, stage) = out[:, :-4], out[:, -4:].T
+            sees = sight > 0.5
+            for i in range(2):  # 换了要找的东西（连续几帧确认）就重新记忆
+                changed[i] = changed[i] + 1 if stage[i] != phase[i] else 0
+                if phase[i] is None or changed[i] >= 6:
+                    minds[i] = minds[i] if phase[i] is None else Memory()
+                    phase[i], changed[i] = stage[i], 0
             allowed = np.array([m.allowed(s) for m, s in zip(minds, sees)])
             self.allowed[at : at + 2] = torch.from_numpy(allowed).cuda()
-            out[:, -3 - len(SEEK) : -3][~allowed] = -1e9
-            acts, logps = draw(self.rng, out[:, :-3])
+            out[:, -len(SEEK) :][~allowed] = -1e9
+            acts, logps = draw(self.rng, out)
             mask = np.array(masks(k))
             held = np.where(mask, acts, held)
             held[sees, 5] = 0  # 转到一半看见了就停下，改用精细瞄准
-            env.act(held.tolist(), k)
+            env.act(held.tolist(), k, stage == 2)
             for i, mind in enumerate(minds):
-                mind.note(sees[i], views[i][1], out[i, -1], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
+                mind.note(sees[i], views[i][1], yaw[i], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
             now = time.monotonic()
             loop.append((now - last) * 1000)
             age.append((now - min(stamps)) * 1000)
@@ -298,7 +385,7 @@ class Trainer:
                 used_heads = mask & np.array((True, held[i, 5] == 0, True, True, True, True))
                 track["mask"].append(used_heads)
                 track["logp"].append(float((logps[i] * used_heads).sum()))
-                track["value"].append(float(out[i, -3]))
+                track["value"].append(float(value[i]))
                 track["note"].append((stamps[i], views[i], aims[i][0]))
             k += 1
         env.finish()
@@ -308,13 +395,19 @@ class Trainer:
         for (_, a), (_, b) in zip(rest, rest[1:]):
             for i, r in enumerate(outcome(a, b, False, seen)):
                 tracks[i]["reward"][-1] += r
+            for i, r in enumerate(looted(a, b) if loot else ()):
+                tracks[i]["reward"][-1] += r
         best, closing = winner(final), ending(final, LIFE)
         for i, track in enumerate(tracks):
             track["reward"][-1] += closing[i]
-            track["label"], track["bearing"] = [], []
+            track["label"], track["bearing"], track["goods"] = [], [], []
             for t, view, zoom in track.pop("note"):
                 s = frame_state(env.history, t, i, view)
-                track["label"].append(label(s, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom), SCALE))
+                focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
+                track["label"].append(label(s, focal, SCALE))
+                # 最后一项：该捡的东西在右边多少度（没有则为 0）。
+                aside = (view[1] - math.degrees(math.atan2(*(a - b for a, b in zip(s["item"][1::-1], s["eye"][1::-1])))) + 180) % 360 - 180
+                track["goods"].append((*goods(s, focal, SCALE), aside if s["there"] else 0.0))
                 x, y = (a - b for a, b in zip(s["target"][:2], s["eye"][:2]))
                 yaw, far = math.radians(view[1]), max(1.0, math.hypot(x, y))
                 track["bearing"].append((
@@ -339,11 +432,16 @@ class Trainer:
                 self.drilling = False
                 torch.save(self.agent.state_dict(), RUN / "turned.pt")
                 print("转身达标，进入蓝箱阶段", flush=True)
+        elif loot:
+            # 双方各两件，8 秒内捡到的比例；六成为界调整难度。
+            quick = np.mean([any(st[i]["stage"] >= n and st[i]["time"] - begin <= 8 for _, st in env.history) for i in range(2) for n in (1, 2)])
+            self.stash = float(min(1.0, max(0.0, self.stash + 0.05 * (quick - 0.6))))
         elif side is None and not drill:
             self.level = min(1.0, max(0.1, self.level + 0.04 * (max(s["taken"] for s in final) / LIFE - 0.6)))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:], [50, 95])]
+        got = [[next((round(st[i]["time"] - begin, 1) for _, st in env.history if st[i]["stage"] >= n), None) for i in range(2)] for n in (1, 2)]
         metrics = dict(
-            round=self.round, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
+            round=self.round, loot=loot, stash=round(self.stash, 2), gun_s=got[0] if loot else None, ammo_s=got[1] if loot else None, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
             spin=spin, hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
             elapsed=round(final[0]["time"] - env.start, 2),
             hz=round(k / (final[0]["time"] - env.start), 1),
@@ -386,6 +484,21 @@ class Trainer:
         xy = self.agent.eyes.localizer.centers[logits.argmax(1)]
         return round(math.degrees(math.atan((xy - labels[ids, :2]).norm(dim=1).median().item() / FOCAL)), 2)  # 未开镜的换算，开镜时略偏大
 
+    @torch.no_grad()
+    def check_items(self, now, wares):
+        """训练该批之前测：阶段判断正确率（缺枪、缺子弹、能打），以及物品方向误差中位数（度）。"""
+        ids = torch.randperm(len(now), device="cuda")[:1024]
+        grid, truth = self.bank[now[ids]].float(), wares[ids]
+        stage = truth[:, 3].long()
+        right = self.agent.items.status(grid).argmax(1) == stage
+        scores = [right[stage == n].float().mean().item() if (stage == n).any() else -1.0 for n in range(3)]
+        rows = ((stage < 2) & (truth[:, 2] > 0)).nonzero()[:, 0]
+        if len(rows) < 10:
+            return [*scores, -1.0]
+        heat, _ = self.agent.items.find(grid[rows], stage[rows])
+        miss = (self.agent.items.centers[heat.argmax(1)] - truth[rows, :2]).norm(dim=1).median().item()
+        return [*scores, math.degrees(math.atan(miss / FOCAL))]
+
     def update(self, tracks):
         join = lambda key, kind: torch.as_tensor(np.concatenate([np.asarray(t[key]) for t in tracks]), dtype=kind, device="cuda")
         now, old = join("now", torch.long), join("old", torch.long)
@@ -397,12 +510,17 @@ class Trainer:
         adv = torch.as_tensor(np.concatenate(adv), device="cuda")
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         aim = self.aim_error(now, labels)
+        wares = join("goods", torch.float32)
+        seen = [round(v, 2) for v in self.check_items(now, wares)]
         # 该往哪边大转身：对手在画面里、或就在正前方被挡住时为 0，否则取最接近的角度。
         left_over = torch.rad2deg(torch.atan2(bearing[:, 0], bearing[:, 1])) - self.zooms[now, 1]
         left_over = (left_over + 180) % 360 - 180
+        lacking = wares[:, 3] < 2
+        left_over = torch.where(lacking, (wares[:, 4] - self.zooms[now, 1] + 180) % 360 - 180, left_over)
+        shown = torch.where(lacking, wares[:, 2], labels[:, 2]) > 0
         choices = torch.tensor(SEEK[1:], device="cuda", dtype=torch.float32)
         lesson = (left_over[:, None] - choices).abs().argmin(1) + 1
-        lesson[(labels[:, 2] > 0) | (left_over.abs() < 20)] = 0
+        lesson[shown | (left_over.abs() < 20)] = 0
         hidden = (labels[:, 2] == 0) & (bearing[:, 0].abs() > 0.3)
         side = None
         if hidden.sum() >= 30:
@@ -428,27 +546,33 @@ class Trainer:
                 break
         # 定位头：相邻帧几乎相同，每 8 帧留一帧进回放。
         keep = torch.randperm(len(now), device="cuda")[: len(now) // 8]
-        self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep]))
-        head, aux = self.agent.eyes.localizer, []
+        self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep]))
+        head, items, aux = self.agent.eyes.localizer, self.agent.items, []
         for j in range(60):
-            frames, truth, sound, toward, aims, memory, turn = self.replay[-1 - j % len(self.replay)]
+            frames, truth, sound, toward, aims, memory, turn, ware = self.replay[-1 - j % len(self.replay)]
             ids = torch.randint(len(frames), (128,), device="cuda")
             loss = head.loss(frames[ids].float(), truth[ids])
             ears = self.agent.ears
             heard = ears(sound[ids])
             where = ears.where(heard)
             sight, _ = self.agent.look(frames[ids].float(), aims[ids, :1])
-            seek = self.agent.seek(torch.cat((heard, where.detach(), memory[ids], sight.detach().sigmoid()), 1))
+            # 缺装备时“看得见”指的是要捡的东西，与执行时一致。
+            stage = ware[ids, 3].long()
+            with torch.no_grad():
+                _, found = items.find(frames[ids].float(), stage.clamp(max=1))
+                spotted = torch.where((stage < 2)[:, None], found, sight).sigmoid()
+            seek = self.agent.seek(torch.cat((heard, where.detach(), memory[ids], spotted, nn.functional.one_hot(stage, 3).float()), 1))
+            loss = loss + items.loss(frames[ids].float(), ware[ids])
             loss = loss + nn.functional.mse_loss(where, toward[ids])
             loss = loss + nn.functional.binary_cross_entropy_with_logits(sight[:, 0], (truth[ids, 2] > 0).float())
             loss = loss + nn.functional.cross_entropy(seek, turn[ids])
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_([*head.parameters(), *ears.parameters(), *self.agent.sight.parameters(), *self.agent.seek.parameters()], 2.0)
+            nn.utils.clip_grad_norm_([*head.parameters(), *items.parameters(), *ears.parameters(), *self.agent.sight.parameters(), *self.agent.seek.parameters()], 2.0)
             self.optimizer.step()
             aux.append(loss.item())
         self.updates += 1
-        row = dict(step=self.steps, stage="转身" if self.drilling else "蓝箱", turn=round(self.turn), level=round(self.level, 2), updates=self.updates, kl=round(float(np.mean(kls)), 4), aim_error_deg=aim, hear_side=side, auxiliary_loss=round(float(np.mean(aux)), 3))
+        row = dict(step=self.steps, stage="转身" if self.drilling else "蓝箱", turn=round(self.turn), level=round(self.level, 2), updates=self.updates, kl=round(float(np.mean(kls)), 4), aim_error_deg=aim, hear_side=side, items=seen, stash=round(self.stash, 2), auxiliary_loss=round(float(np.mean(aux)), 3))
         if not all(math.isfinite(v) for v in row.values() if isinstance(v, float)):
             raise FloatingPointError(f"更新出现非有限值：{row}")
         torch.save(self.agent.state_dict(), RUN / "next.pt")
@@ -460,7 +584,7 @@ class Trainer:
             if self.updates and self.updates % 3 == 0 and self.evals < self.updates // 3:
                 self.evaluate()
             tracks, frames = [], 0
-            while frames < BATCH_FRAMES and frames + 1700 < CAPACITY:
+            while frames < BATCH_FRAMES and frames + LONGEST < CAPACITY:
                 pair, metrics = self.play(None, frames)
                 tracks += pair
                 frames += 2 * metrics["frames"]

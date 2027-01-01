@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "rl"))
-from duel_task import STEADY, bearing, ending, facing, finished, label, outcome, winner  # noqa: E402
+from duel_task import STEADY, bearing, ending, facing, finished, goods, label, looted, outcome, winner  # noqa: E402
 
 
 def state(**kw):
@@ -32,6 +32,19 @@ class DuelTaskTest(unittest.TestCase):
             self.assertEqual(outcome(now, now, False, seen), [0, 0])
         self.assertEqual(outcome(now, now, False, seen), [1, 0])
         self.assertEqual(outcome(now, now, False, seen), [0, 0])
+
+    def test_looting(self):
+        far = state(stage=0, there=True, clear=True, item=(200, 0, -60), pos=(0, 0, 0))
+        near, got = dict(far, pos=(100, 0, 0)), dict(far, stage=1, item=(0, 300, -60))
+        self.assertEqual(looted([far, far], [near, got]), [1.0, 2.0])
+        u, v, shown, stage = goods(far, 100)
+        self.assertAlmostEqual(u, 0)
+        self.assertAlmostEqual(v, 100 * 56 / 200)
+        self.assertTrue(shown)
+        self.assertEqual(stage, 0)
+        self.assertEqual(goods(dict(far, stage=2), 100), (0.0, 0.0, False, 2))
+        # 缺子弹时弹匣是空的，扳机标签是换弹，但物品照样要找。
+        self.assertTrue(goods(dict(far, stage=1, clip=0), 100)[2])
 
     def test_timeout_is_graded_by_damage(self):
         near, one = ending([state(taken=10.0), state(taken=199.0)], 200)

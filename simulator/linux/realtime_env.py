@@ -13,7 +13,7 @@ import numpy as np
 from duel_env import (
     ACTIONS, CHECK_EVERY, COUNT_DEGREES, COUNTS, LIT, ZOOM_TURN, LocalDuel,
 )  # fmt: skip
-from duel_task import finished
+from duel_task import DEADLINE, LOOT_DEADLINE, finished
 from sound import RATE, Recorder
 
 # 自己的位置由客户端预测，比服务端记录早约一个时钟。
@@ -22,6 +22,7 @@ PERIOD = 1 / 60
 # 大转身的可选角度（度，右为正），0 表示精细瞄准。
 # 前 SEEK_MOVE 帧转完，余下几帧停住，等画面稳定后再决定下一次。
 SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 8, 14
+PRESS = 12  # 拾取、换弹键每 12 帧点按一次
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
 EDGES = np.geomspace(60, RATE / 2, BANDS + 1)
@@ -85,7 +86,7 @@ class RealtimeDuel(LocalDuel):
                     hand.correct(mark, s["angles"])
                     s["lit"] = states[0]["time"] - self.start < 0.5
                 self.history.append((mark, states))
-                if finished(self.start, states, 0):
+                if finished(self.start, states, 0, deadline=self.deadline):
                     self.over.set()
                 elif lit and states[0]["time"] - self.start >= LIT:
                     self.scene.highlight(False)
@@ -115,19 +116,24 @@ class RealtimeDuel(LocalDuel):
         sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
         return images, stamps, views, aims, sounds, repeated
 
-    def reset(self, hidden=1.0, facing=(0.0, 25.0), site=None):
+    def reset(self, hidden=1.0, facing=(0.0, 25.0), site=None, loot=None):
+        """loot 为捡枪任务的难度（0–1）；None 时出生就有枪。"""
         if self.round % CHECK_EVERY == 0:
             self.ensure_damage()
             self.calibrate()
         self.release()
         self.round += 1
-        self.scene.reset(self.round % 2, hidden, facing, site)
+        self.loot, self.deadline = loot is not None, DEADLINE if loot is None else LOOT_DEADLINE
+        if self.loot:
+            self.scene.reset_loot(self.round % 2, loot)
+        else:
+            self.scene.reset(self.round % 2, hidden, facing, site)
         time.sleep(0.7)
         self.scene.highlight(True)
         time.sleep(0.35)
         states = self.scene.read()
         for hand, s in zip(self.hands, states):
-            if not s["alive"] or s["hits"] or s["clip"] <= 0:
+            if not s["alive"] or s["hits"] or (s["clip"] <= 0) != self.loot:
                 raise RuntimeError(f"对战初始状态异常：{s}")
             s["lit"] = True
             hand.anchor(s["angles"])
@@ -138,11 +144,15 @@ class RealtimeDuel(LocalDuel):
         self.watcher.start()
         self.due = time.monotonic()
 
-    def act(self, actions, k):
-        """k 为回合内的步数，决定大转身进行到哪里。"""
-        for hand, action in zip(self.hands, actions):
+    def act(self, actions, k, armed=(True, True)):
+        """k 为回合内的步数，决定大转身进行到哪里；armed 为策略自己判断的“能不能打”。"""
+        for hand, action, ready in zip(self.hands, actions, armed):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
-            aim = ("aim",) if action[4] else ()
+            aim = ("aim",) if action[4] and ready else ()
+            if ready and key == "interact" or not ready and key == "attack":
+                key = None  # 有枪不捡，没枪不挥拳
+            elif key in ("interact", "reload") and k % PRESS >= PRESS // 2:
+                key = None  # 按下的瞬间才生效（掏枪时按的换弹会被忽略），所以反复点按
             if seek := SEEK[action[5]]:
                 # 大转身：把整个角度平均分到 SEEK_MOVE 帧，期间不用精细转动。
                 scale = 1 + (ZOOM_TURN - 1) * hand.zoom(time.monotonic())

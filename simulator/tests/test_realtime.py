@@ -13,7 +13,7 @@ from duel_task import bearing  # noqa: E402
 from realtime_env import BANDS, SEEK, SEEK_HOLD, WINDOW, RealtimeDuel, frame_state, moment, spectrum  # noqa: E402
 
 from seek import Memory  # noqa: E402
-from duel_scene import SIDES, SITES, DuelScene  # noqa: E402
+from duel_scene import CRATES, HALL, SIDES, SITES, DuelScene  # noqa: E402
 
 
 class RealtimeTest(unittest.TestCase):
@@ -58,6 +58,26 @@ class RealtimeTest(unittest.TestCase):
                     self.assertFalse(-1286 < x < -1024 and 1049 < y < 1176)
                 see = dict(eye=a[:2], target=b[:2], angles=(0, a[2], 0))
                 self.assertAlmostEqual(bearing(see), 0, places=4)
+
+    def test_stash_is_reachable_and_closer_to_its_owner(self):
+        scene = DuelScene(None, ("a", "b"))
+        for level in (0.0, 0.5, 1.0):
+            for _ in range(100):
+                pair = scene.stash(level)
+                for (x, y, _, gun, ammo), foe in zip(pair, pair[::-1]):
+                    for spot in ((x, y), gun, ammo):
+                        self.assertTrue(all(a <= v <= b for v, (a, b) in zip(spot, HALL)))
+                        self.assertTrue(all(math.dist(spot, c) > 50 for c in CRATES))
+                    for item in (gun, ammo):
+                        self.assertLess(math.dist((x, y), item), math.dist(foe[:2], item))
+
+    def test_keys_depend_on_being_armed(self):
+        sent = []
+        hand = types.SimpleNamespace(zoom=lambda t: 0.0, set=lambda keys, dx, dy: sent.append(keys))
+        env = types.SimpleNamespace(hands=[hand])
+        for key, armed, k in ((0, False, 0), (0, False, 6), (0, True, 0), (1, True, 0), (1, False, 0)):
+            RealtimeDuel.act(env, [[0, 0, 0, key, 1, 0]], k, [armed])
+        self.assertEqual(sent, [("interact",), (None,), ("aim", None), ("aim", "attack"), (None,)])
 
     def test_big_turn_reaches_the_chosen_angle(self):
         sent = []

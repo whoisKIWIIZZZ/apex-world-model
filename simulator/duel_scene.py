@@ -14,6 +14,10 @@ SITES = dict(
     west=((-1410.0, -1360.0), (1000.0, 1330.0)),
     east=((-985.0, -935.0), (970.0, 1300.0)),
 )
+# 捡枪任务：大厅武器架前的平地，中间有三个木箱。
+HALL, HALL_FLOOR = ((-7050.0, -6810.0), (40.0, 990.0)), -19.0
+CRATES = ((-6885.0, 362.0), (-6950.0, 500.0), (-6890.0, 662.0))
+AMMO, ROUNDS = "bullet", 90
 OPEN_CENTER, OPEN_GAP = (-1200.0, 1285.0), (240.0, 340.0)
 # R99、一倍镜、紫色弹夹（27 发）；紫甲 100 护盾。
 WEAPON = "mp_weapon_r97"
@@ -44,12 +48,27 @@ if (!("r5cHook" in p.s)) {
 };
 """
 
+# 清掉上一回合放在地上的枪和子弹。
+CLEAN = """
+if ("r5cDuel" in p.s) {
+    table old=expect table(p.s.r5cDuel);
+    if ("gun" in old) {
+        entity g=expect entity(old.gun); entity a=expect entity(old.ammo);
+        if (IsValid(g)) g.Destroy();
+        if (IsValid(a)) a.Destroy();
+    };
+};
+"""
+
 RESET = """
 p.SetVelocity(<0,0,0>);
 p.SetOrigin(<X,Y,FLOOR>);
 p.SnapEyeAngles(<0,YAW,0>);
 Inventory_SetPlayerEquipment(p,"ARMOR_ITEM","armor");
 p.SetHealth(HEALTH); p.SetShieldHealthMax(SHIELD); p.SetShieldHealth(SHIELD);
+"""
+
+ARM = """
 entity w=p.GetNormalWeapon(WEAPON_INVENTORY_SLOT_PRIMARY_0);
 if (!IsValid(w) || w.GetWeaponClassName()!="WEAPON") {
     if (IsValid(w)) p.TakeWeaponByEntNow(w);
@@ -60,7 +79,20 @@ w.SetWeaponPrimaryClipCount(w.GetWeaponPrimaryClipCountMax());
 int pool=w.GetWeaponAmmoPoolType();
 p.AmmoPool_SetCapacity(RESERVE); p.AmmoPool_SetCount(pool,RESERVE);
 p.SetActiveWeaponBySlot(eActiveInventorySlot.mainHand,WEAPON_INVENTORY_SLOT_PRIMARY_0);
-p.s.r5cDuel <- {foe=f.GetEncodedEHandle(),over=false,lost=-1.0,taken=0.0,hits=0};
+p.s.r5cDuel <- {foe=f.GetEncodedEHandle(),over=false,lost=-1.0,taken=0.0,hits=0,loot=false,got=true};
+"""
+
+# 空手、没有子弹；枪和子弹放在地上。
+LOOT = """
+foreach(int slot in [WEAPON_INVENTORY_SLOT_PRIMARY_0,WEAPON_INVENTORY_SLOT_PRIMARY_1]) {
+    entity w=p.GetNormalWeapon(slot);
+    if (IsValid(w)) p.TakeWeaponByEntNow(w);
+};
+p.AmmoPool_SetCount(eAmmoPoolType.AMMO,0);
+p.SetActiveWeaponBySlot(eActiveInventorySlot.mainHand,WEAPON_INVENTORY_SLOT_PRIMARY_2);
+entity g=SpawnGenericLoot("WEAPON",<GUN_XY,GROUND>,<0,SPIN,90>,0);
+entity a=SpawnGenericLoot("AMMO",<AMMO_XY,GROUND>,<0,0,0>,ROUNDS);
+p.s.r5cDuel <- {foe=f.GetEncodedEHandle(),over=false,lost=-1.0,taken=0.0,hits=0,loot=true,got=false,gun=g,ammo=a};
 """
 
 TURN = """
@@ -68,15 +100,43 @@ vector v=p.EyeAngles(); float pitch=v.x+DY; if (pitch>80) pitch=80.0; if (pitch 
 p.SnapEyeAngles(<pitch,v.y+DX,0>);
 """
 
+# stage：0 没有枪，1 有枪没子弹，2 可以打。item 是此刻该去捡的东西（自己的没了就找对手的）。
+# 捡到枪时换成带镜和弹夹的同款，并清空弹匣，所以必须再捡子弹、换弹。
 READ = """
 table m=expect table(p.s.r5cDuel);
+entity h=p.GetNormalWeapon(WEAPON_INVENTORY_SLOT_PRIMARY_0);
+bool own=IsValid(h) && h.GetWeaponClassName()=="WEAPON";
+if (own && !expect bool(m.got)) {
+    m.got=true; p.TakeWeaponByEntNow(h);
+    p.GiveWeapon("WEAPON",WEAPON_INVENTORY_SLOT_PRIMARY_0,MODS_LIST);
+    h=p.GetNormalWeapon(WEAPON_INVENTORY_SLOT_PRIMARY_0);
+    h.SetWeaponPrimaryClipCount(0);
+    p.SetActiveWeaponBySlot(eActiveInventorySlot.mainHand,WEAPON_INVENTORY_SLOT_PRIMARY_0);
+};
+int stage=own?((h.GetWeaponPrimaryClipCount()+p.AmmoPool_GetCount(eAmmoPoolType.AMMO)>0)?2:1):0;
+vector item=<0,0,0>; bool there=false; bool clear=false;
+if (stage<2 && expect bool(m.loot)) {
+    float best=99999.0;
+    foreach(entity q in [p,f]) {
+        table t=expect table(q.s.r5cDuel);
+        if (!("gun" in t)) continue;
+        entity g=expect entity(stage==0?t.gun:t.ammo);
+        if (!IsValid(g)) continue;
+        float far=Distance(g.GetOrigin(),p.GetOrigin());
+        if (far<best) { best=far; item=g.GetOrigin(); there=true; };
+    };
+    if (there) {
+        TraceResults r=TraceLine(p.EyePosition(),item+<0,0,8>,[p,f],TRACE_MASK_SHOT,TRACE_COLLISION_GROUP_NONE);
+        clear=Distance(r.endPos,item+<0,0,8>)<25;
+    };
+};
 entity w=p.GetActiveWeapon(eActiveInventorySlot.mainHand);
 TraceResults t=TraceLine(p.EyePosition(),f.EyePosition()-<0,0,15>,[p,f],TRACE_MASK_SHOT,TRACE_COLLISION_GROUP_NONE);
 rows.append({name=p.GetPlayerName(),time=Time(),alive=IsAlive(p),pos=p.GetOrigin(),
     eye=p.EyePosition(),angles=p.EyeAngles(),hp=p.GetHealth(),shield=p.GetShieldHealth(),
     target=f.GetOrigin(),visible=t.fraction>0.99,
     clip=(IsValid(w) && w.GetWeaponClassName()=="WEAPON")?w.GetWeaponPrimaryClipCount():-1,
-    zoom=p.GetZoomFrac(),taken=m.taken,hits=m.hits,lost=m.lost});
+    stage=stage,item=item,there=there,clear=clear,zoom=p.GetZoomFrac(),taken=m.taken,hits=m.hits,lost=m.lost});
 """
 
 
@@ -110,6 +170,7 @@ class DuelScene:
             f"foreach(entity q in GetPlayerArray()) {{ {find} }}; "
             f"{parts} AgentLink_Reply(Agent_Json({{rows=rows}}));"
         ).replace("WEAPON\"", WEAPON + '"')
+        code = code.replace("MODS_LIST", MODS).replace('"AMMO"', f'"{AMMO}"').replace("Type.AMMO", f"Type.{AMMO}")
         return json.loads(self.query(" ".join(code.split()))["reply"])["rows"]
 
     def turn(self, turns):
@@ -187,6 +248,54 @@ class DuelScene:
         yaw = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
         return ((*a, yaw), (*b, yaw + 180))
 
+    def stash(self, level):
+        """捡枪任务的摆放：每人 (x, y, 朝向, 枪, 子弹)。level 0–1，越大越远、越不在眼前。"""
+        pick = self.rng.uniform
+
+        def spot(near=None, low=0.0, high=0.0, margin=50):
+            while True:
+                if near is None:
+                    x, y = (pick(*r) for r in HALL)
+                else:
+                    far, way = pick(low, high), pick(0, 2 * math.pi)
+                    x, y = near[0] + far * math.cos(way), near[1] + far * math.sin(way)
+                inside = all(a <= v <= b for v, (a, b) in zip((x, y), HALL))
+                if inside and all(math.dist((x, y), c) > margin for c in CRATES):
+                    return x, y
+
+        while True:
+            a, b = spot(), spot()
+            if math.dist(a, b) < 380:
+                continue
+            out = []
+            for me, foe in ((a, b), (b, a)):
+                gun = spot(me, 90, 130 + 170 * level)
+                ammo = spot(gun, 45, 70 + 130 * level)
+                if any(math.dist(me, i) + 60 > math.dist(foe, i) for i in (gun, ammo)):
+                    break
+                yaw = math.degrees(math.atan2(gun[1] - me[1], gun[0] - me[0]))
+                yaw += self.rng.choice((-1, 1)) * pick(0, 25 + 125 * level)
+                out.append((*me, yaw, gun, ammo))
+            if len(out) == 2:
+                return out
+
+    def reset_loot(self, swap, level):
+        """空手出生，枪和子弹在大厅地上。"""
+        stash, bodies = self.stash(level), []
+        for i in range(2):
+            x, y, yaw, gun, ammo = stash[i ^ swap]
+            code = CLEAN + HOOK + RESET + LOOT
+            for name, value in (
+                ("X,Y,FLOOR", f"{x:.1f},{y:.1f},{HALL_FLOOR + 1}"), ("YAW", f"{yaw:.1f}"),
+                ("AMMO_XY", "%.1f,%.1f" % ammo), ("GUN_XY", "%.1f,%.1f" % gun),
+                ("GROUND", str(HALL_FLOOR + 6)), ("SPIN", f"{self.rng.uniform(0, 360):.0f}"),
+                ("ROUNDS", str(ROUNDS)), ("ARMOR_ITEM", ARMOR),
+                ("HEALTH)", f"{HEALTH})"), ("SHIELD)", f"{SHIELD})"),
+            ):  # fmt: skip
+                code = code.replace(name, value)
+            bodies.append(code)
+        self.run(*bodies)
+
     def reset(self, swap, hidden=1.0, facing=(0.0, 25.0), site=None):
         """facing：出生朝向偏离对手的角度范围（度），左右随机。
 
@@ -198,14 +307,13 @@ class DuelScene:
         for i in range(2):
             x, y, yaw = sides[i ^ swap]
             bodies.append(
-                HOOK
-                + RESET.replace("X,Y", f"{x + self.rng.uniform(-15, 15) * jitter:.1f},"
+                CLEAN + HOOK
+                + (RESET + ARM).replace("X,Y", f"{x + self.rng.uniform(-15, 15) * jitter:.1f},"
                                 f"{y + self.rng.uniform(-30, 30) * hidden * jitter:.1f}")
                 .replace("RESERVE", str(RESERVE))
                 .replace("FLOOR", str(FLOOR))
                 .replace("YAW", f"{yaw + self.rng.choice((-1, 1)) * self.rng.uniform(*facing):.1f}")
                 .replace("ARMOR_ITEM", ARMOR)
-                .replace("MODS_LIST", MODS)
                 .replace("HEALTH)", f"{HEALTH})")
                 .replace("SHIELD)", f"{SHIELD})")
             )

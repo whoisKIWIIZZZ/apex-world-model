@@ -51,6 +51,10 @@ class Localization(nn.Module):
     def point(self, grid, focal):
         """对手方向（度，右、下为正）、热图置信度、扳机类别。"""
         logits, status = self(grid)
+        return *self.refine(logits, focal), status
+
+    def refine(self, logits, focal):
+        """热图 → 方向（度，右、下为正）和置信度。"""
         # 在预测峰值附近计算亚 patch 中心。低置信度区域对动作分布影响较小。
         peak = self.centers[logits.argmax(1)]
         distance = (self.centers - peak[:, None]).square().sum(-1)
@@ -59,7 +63,7 @@ class Localization(nn.Module):
         confidence = logits.softmax(-1).amax(1, keepdim=True) * 6
         yaw = torch.rad2deg(torch.atan(x / focal))
         pitch = torch.rad2deg(torch.atan(y / torch.sqrt(focal**2 + x.square())))
-        return yaw, pitch, confidence.clamp(max=1), status
+        return yaw, pitch, confidence.clamp(max=1)
 
     def forward(self, grid):
         logits = self.heatmap(grid).flatten(1)
@@ -89,30 +93,32 @@ class Localization(nn.Module):
         """
         zoom = grid.new_zeros(len(grid), 1) if zoom is None else zoom
         focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
-        turn = 1 + (ZOOM_TURN - 1) * zoom
         yaw, pitch, confidence, status = self.point(grid, focal)
+        ready = 1 - status.softmax(1)[:, :1]
+        trigger = torch.cat(
+            (status.log_softmax(1).clamp(min=-6), torch.full_like(yaw, -4)), 1
+        )
+        return torch.cat(
+            (self.steer(yaw, pitch, confidence * ready, zoom, pending), trigger),
+            dim=1,
+        )
+
+    def steer(self, yaw, pitch, weight, zoom, pending=None):
+        """把方向误差换成水平、垂直两个动作头的偏好。"""
+        turn = 1 + (ZOOM_TURN - 1) * zoom
         if pending is not None:
             yaw, pitch = yaw - pending[:, :1], pitch - pending[:, 1:]
-        ready = 1 - status.softmax(1)[:, :1]
 
         def prior(error, bins):
             # 一步转不到位时选最大的一档。
             bins = bins * turn
             limit = bins.abs().amax(1, keepdim=True)
-            mean = (GAIN * error * confidence * ready).clamp(-limit, limit)
+            mean = (GAIN * error * weight).clamp(-limit, limit)
             width = 1.25 * TURN + 0.20 * mean.abs()
             return -((bins - mean) / width).square().clamp(max=7)
 
-        trigger = torch.cat(
-            (status.log_softmax(1).clamp(min=-6), torch.full_like(yaw, -4)), 1
-        )
         return torch.cat(
-            (
-                prior(yaw, self.horizontal),
-                prior(pitch, self.vertical),
-                trigger,
-            ),
-            dim=1,
+            (prior(yaw, self.horizontal), prior(pitch, self.vertical)), dim=1
         )
 
 
