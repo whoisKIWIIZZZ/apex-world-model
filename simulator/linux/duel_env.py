@@ -24,7 +24,7 @@ from duel_task import ACTIONS, DEADLINE, finished  # noqa: E402
 KEYS = dict(
     forward="W", back="S", left="A", right="D", sprint="LSHIFT",
     jump="SPACE", crouch="LCTRL", attack="MOUSE1", reload="R",
-    aim="MOUSE2",
+    aim="MOUSE2", interact="F",
 )  # fmt: skip
 TICK = 0.05
 HORIZON = round(DEADLINE / TICK) + 20

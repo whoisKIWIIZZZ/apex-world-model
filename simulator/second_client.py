@@ -47,8 +47,8 @@ class Slot:
     """第 index 个附加客户端的全部路径和编号。index 从 2 开始。"""
 
     def __init__(self, game: str, work: str, index: int):
-        if not 2 <= index <= 9:
-            raise ValueError("index 取 2–9")
+        if not 2 <= index <= 60:
+            raise ValueError("index 取 2–60")
         self.game = Path(game).resolve()
         self.work = Path(work).resolve()
         self.index = index
@@ -348,8 +348,8 @@ def run_script(slot: Slot, rest: list[str]) -> None:
     runpy.run_path(rest[0], run_name="__main__")
 
 
-def first_session(slot: Slot) -> tuple[Path, dict]:
-    """找到启动器正在运行且已进入靶场的会话。"""
+def first_session(slot: Slot, early: bool = False) -> tuple[Path, dict]:
+    """找到启动器正在运行且已进入靶场的会话；early 时不要求已经进入。"""
     import psutil
 
     for session in sorted(
@@ -364,7 +364,7 @@ def first_session(slot: Slot) -> tuple[Path, dict]:
         except (OSError, ValueError, KeyError, psutil.Error):
             continue
         if abs(started - native["create_time"]) < 0.001:
-            if state[0] != str(native["pid"]) or state[3] != "1":
+            if state[0] != str(native["pid"]) or (state[3] != "1" and not early):
                 raise RuntimeError("第一个客户端还没有进入靶场")
             if state[2] not in ("firingrange", "play"):
                 raise RuntimeError("第一个客户端需要在靶场或自定义模式中")
@@ -428,7 +428,7 @@ def desktop_session(pid: int) -> int:
     return number.value
 
 
-def relaunch_on_desktop(slot: Slot, name: str, options: str) -> None:
+def relaunch_on_desktop(slot: Slot, name: str, options: str, early: bool) -> None:
     """SSH 终端没有显示器，游戏在其中会崩溃；经计划任务转到登录用户的桌面。"""
     slot.logs.mkdir(parents=True, exist_ok=True)
     slot.stop.unlink(missing_ok=True)
@@ -438,7 +438,7 @@ def relaunch_on_desktop(slot: Slot, name: str, options: str) -> None:
     command = subprocess.list2cmdline(
         [
             sys.executable, "-B", "-u", "-X", "utf8", os.path.abspath(__file__),
-            "join", *slot.arguments(), "--name", name, f"--options={options}",
+            "join", *slot.arguments(), "--name", name, f"--options={options}", *(["--early"] if early else []),
         ]
     )  # fmt: skip
     script = slot.work / f"{task}.cmd"
@@ -526,21 +526,30 @@ def inherit_profile(layout, source: Path, target: Path, uid: int) -> list[str]:
     return copied
 
 
-def join(slot: Slot, name: str, options: list[str]) -> None:
+def server_ready() -> bool:
+    """服务端已载入地图、能执行脚本。"""
+    with contextlib.suppress(Exception):
+        humans()
+        return True
+    return False
+
+
+def join(slot: Slot, name: str, options: list[str], early: bool = False) -> None:
+    """early：大逃杀用。与第一个客户端同时启动，服务端一就绪就连接，赶在人机占满名额之前。"""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):
         raise ValueError("名字只能用字母、数字、下划线和连字符")
-    first, source = first_session(slot)
+    first, source = first_session(slot, early)
     native = json.loads((first / "client-native.json").read_text("utf-8-sig"))
     if desktop_session(os.getpid()) != desktop_session(int(native["pid"])):
-        return relaunch_on_desktop(slot, name, " ".join(options))
+        return relaunch_on_desktop(slot, name, " ".join(options), early)
     slot.stop.unlink(missing_ok=True)
     layout = slot.configure()
     import psutil
 
-    present = [p["name"] for p in humans()]
+    present = [] if early else [p["name"] for p in humans()]
     if name in present:
         raise RuntimeError("服务端已有同名玩家")
-    if not present:
+    if not present and not early:
         raise RuntimeError("服务端没有玩家，无法确定要加入的队伍")
     os.environ[layout.PROFILE_ENV] = str(slot.state / "profile")
     os.environ[layout.ACCOUNT_ENV] = str(slot.uid)
@@ -635,6 +644,10 @@ def join(slot: Slot, name: str, options: list[str]) -> None:
 
         wait(relay_ready, 60, "中转程序就绪")
         watch = RuntimeObserver(game.pid, game.start_ticks, log)
+        if early:
+            print("等待服务端载入地图", flush=True)
+            wait(lambda: relay_ready() and server_ready(), 300, "服务端载入地图")
+            print("开始连接", flush=True)
         line = f"{route['cookie']} {game.pid} 1 connect\n"
         queue.with_suffix(".tmp").write_text(line, encoding="ascii")
         queue.with_suffix(".tmp").replace(queue)
@@ -649,7 +662,8 @@ def join(slot: Slot, name: str, options: list[str]) -> None:
             30,
             "服务端出现第二名玩家",
         )
-        squad = join_squad(name, present[0])
+        # 大逃杀由游戏自己分队，全图在同一分层，不需要改。
+        squad = None if early else join_squad(name, present[0])
         atomic_json(
             session / "client-native.json",
             {
@@ -663,7 +677,8 @@ def join(slot: Slot, name: str, options: list[str]) -> None:
             },
         )
         atomic_native_state(state, game.pid, 1, source["name"], True)
-        print(f"已与 {present[0]} 同队同分层：", json.dumps(squad), flush=True)
+        if squad:
+            print(f"已与 {present[0]} 同队同分层：", json.dumps(squad), flush=True)
         print("当前玩家：", json.dumps(humans()), flush=True)
         print(f"会话目录 {session}\n按 Ctrl+C 只退出这个客户端", flush=True)
         while not slot.stop.exists() and game.is_alive() and relay_ready():
@@ -693,6 +708,7 @@ def main() -> None:
     parser.add_argument("--index", type=int, default=2)
     parser.add_argument("--name")
     parser.add_argument("--options", default=OPTIONS)
+    parser.add_argument("--early", action="store_true", help="大逃杀：不等第一个客户端进局")
     if len(sys.argv) > 1 and sys.argv[1] == "script":
         # 辅助脚本自己的参数原样传递。
         head, rest = sys.argv[1:8], sys.argv[8:]
@@ -709,7 +725,7 @@ def main() -> None:
     elif rest:
         parser.error("未知参数：" + " ".join(rest))
     else:
-        join(slot, name, a.options.split())
+        join(slot, name, a.options.split(), a.early)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 import os
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 from duel_env import (
@@ -68,6 +69,8 @@ class RealtimeDuel(LocalDuel):
         self.cameras = [Camera(c, size) for c in self.clients]
         self.ears = [Recorder(folder, n) for n in (1, 2)]
         self.due = 0.0
+        self.beat = Path(folder) / "training"  # 网页据此判断是否在训练
+        self.beats = 0
         self.history, self.watcher, self.error = [], None, None
         self.over = threading.Event()
 
@@ -93,6 +96,9 @@ class RealtimeDuel(LocalDuel):
 
     def observe(self):
         """等到下一个 1/60 秒；返回双方最新画面、画面时刻、该帧视角、（开镜程度，未显示的转动）、刚听到的声音、是否为重复帧。"""
+        if self.beats % 60 == 0:
+            self.beat.touch()
+        self.beats += 1
         now = time.monotonic()
         # 落后时从现在重新计时，不连续补步。
         self.due = max(self.due + PERIOD, now)

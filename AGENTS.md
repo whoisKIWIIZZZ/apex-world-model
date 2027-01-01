@@ -32,6 +32,7 @@ AgentLink 在服务端执行 Squirrel 脚本，是读取状态、生成实体和
 | `arena.py` → `rl/bridge.py` | Windows 主动经 SSH 连到训练端 Unix socket |
 | `rl/train.py`、`rl/vision.py` | 冻结 DINOv3 ViT-B/16 + SB3 PPO |
 | `second_client.py` | 附加客户端加入同一局（见下） |
+| `linux/br_squads.py` | 大逃杀开局前编队（见“大逃杀”） |
 | `duel.py`、`duel_scene.py` | 双人对战：两个附加客户端的输入、取帧、出生点与胜负 |
 | `rl/duel_train.py`、`rl/duel_task.py` | 双人自博弈训练，网络与 `train.py` 相同 |
 | `linux/` | 无显示器取帧的 Vulkan layer 和读取端 |
@@ -167,6 +168,25 @@ R5C 默认不支持，原因有三：启动器用互斥锁限制单实例；探�
   输入是最近 0.5 秒的双声道 24 频段响度；`hear_side` 是看不见对手时只凭声音判断左右的正确率（训练该批之前测）；
   环境音也能透露自己的朝向，所以它高不等于听出了对手，需用静音或左右对调的对照来确认。
 - `rl/rt_report.py <run 目录>` 按回合段汇总遭遇、胜负、开镜比例和瞄准误差。
+
+### 大逃杀（Linux，已跑通 3 名真人 + 57 名人机）
+
+用启动器自带的“三排机器人”（`triosvsbots`，60 人 20 队，毒圈、物资、跳伞齐全）。目标是 60 个都换成我们的客户端。
+
+- **名额**：服务端上限 60，第一个真人进场后人机约 12 秒补满，之后的连接会被拒绝（`Server_Full`）。
+  `second_client.py join --early` 与第一个客户端一起启动，服务端一载入地图就连接，先占住名额。
+- **分队**：真人激活时所在队伍可能已满，队伍出现 4 人会让服务端脚本报错并关服。
+  `linux/br_squads.py` 在选英雄之前把真人编到一队，多出的人机移到有空位的队。
+- **CPU**：游戏按 CPU 数开工作线程。128 核时每个客户端载入占约 20 核，三个一起要 1.5–3.5 分钟，先后相差太大。
+  在沙箱里把 `/sys/devices/system/cpu/{online,present,possible}` 换成 `0-11` 后约占 4 核，27–43 秒进场。
+- **窗口**：附加客户端要等前一个窗口稳定几秒再启动，否则 Wayland 报 `Wrong configure serial`，该客户端断开。
+- **着色器缓存**：驱动默认上限约 1 GB，超出会清理；沙箱设 `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`。
+- **按键（已用真实键鼠验证）**：F 跳伞 / 拾取；R 换弹；4 使用当前选中的药；按住 4 打开轮盘，鼠标向
+  上 凤凰、右上 大电、右下 小电、左下 注射器、左上 大药，松开后选中。准星要对准物品才能拾取。
+- 服务端可读毒圈：`SURVIVAL_GetDeathFieldCurrentRadius`、`SURVIVAL_GetDeathFieldCenter`、`SURVIVAL_GetCurrentDeathFieldStage`。
+- 不要执行 `ServerCommand("kick …")`：不在白名单，会关服。中转不支持播放列表覆盖，不要用 `SetPlaylistVarOverride`。
+- **资源（720p，一张 4090 上 3 个客户端）**：每个约 4.5 GB 显存、3.5 核、42–47 fps。按此推算，60 个需约 270 GB 显存和 210 核，
+  且要很多张卡才能到 60 fps；需先降画质和分辨率，再分到多台机器。
 
 ### Linux 的 GPU 挂起（已解决）
 

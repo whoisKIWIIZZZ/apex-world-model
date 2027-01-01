@@ -188,8 +188,8 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 message = json.loads(line)
                 slot = int(message["slot"])
-                if not 1 <= slot <= 9:
-                    raise ValueError("slot 取 1–9")
+                if not 1 <= slot <= 60:
+                    raise ValueError("slot 取 1–60")
                 with lock:
                     if slot not in desks:
                         desks[slot] = Desk(slot)

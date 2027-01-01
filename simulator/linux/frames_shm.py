@@ -23,6 +23,10 @@ class Frames:
     def latest(self) -> int:
         return HEAD.unpack_from(self.map)[5]
 
+    def stamp(self) -> int:
+        """最新一帧的单调时钟（纳秒）。"""
+        return SLOT.unpack_from(self.map, HEAD.size + SLOT.size * (self.latest % self.slots))[2]
+
     def read(self, after: int = 0, timeout: float = 2.0, size=None):
         """返回 (序号, 单调时钟纳秒, H×W×3 RGB)；只接受序号大于 after 的完整帧。
 
