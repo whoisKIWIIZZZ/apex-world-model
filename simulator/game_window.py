@@ -27,7 +27,8 @@ PLAYER_QUERY = """
 array rows;
 foreach(entity p in GetPlayerArray()) {
     if(p.IsBot()) continue;
-    rows.append({handle=p.GetEncodedEHandle(),alive=IsAlive(p),
+    rows.append({name=p.GetPlayerName(),
+        handle=p.GetEncodedEHandle(),alive=IsAlive(p),
         origin=p.GetOrigin(),eye=p.EyePosition(),angles=p.EyeAngles(),
         velocity=p.GetVelocity(),ground=p.IsOnGround(),
         health=p.GetHealth(),max_health=p.GetMaxHealth(),
@@ -41,8 +42,14 @@ AgentLink_Reply(Agent_Json({map=GetMapName(),time=Time(),players=rows}));
 
 class Game:
     def __init__(self):
-        session = max(
-            (RUNTIME / "logs").glob("20??????-??????-*"), default=None
+        # 多开时用 R5C_SESSION 指定客户端会话目录，见 second_client.py。
+        chosen = os.environ.get("R5C_SESSION")
+        session = (
+            Path(chosen)
+            if chosen
+            else max(
+                (RUNTIME / "logs").glob("20??????-??????-*"), default=None
+            )
         )
         if session is None:
             raise RuntimeError("没有找到 R5C 会话，请先进入靶场")
@@ -51,8 +58,9 @@ class Game:
         )
         self.pid = int(native["pid"])
         self.process = psutil.Process(self.pid)
+        self.player = os.environ.get("R5C_PLAYER") or native.get("player")
         if not Path(self.process.exe()).samefile(
-            ROOT / "r5apex_dx12.local.exe"
+            native.get("exe", ROOT / "r5apex_dx12.local.exe")
         ):
             raise RuntimeError("客户端路径不匹配")
         if abs(self.process.create_time() - native["create_time"]) > 0.001:
@@ -124,16 +132,19 @@ class Game:
             data = json.loads(self.query(PLAYER_QUERY)["reply"])
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             raise HTTPException(503, "无法读取靶场 AgentLink") from exc
-        if (
-            data["map"] != RANGE
-            or len(data["players"]) != 1
-            or not self.valid()
-        ):
-            raise HTTPException(409, "当前靶场没有唯一的真人角色")
+        players = [
+            p
+            for p in data["players"]
+            if self.player is None or p["name"] == self.player
+        ]
+        if data["map"] != RANGE or len(players) != 1 or not self.valid():
+            raise HTTPException(
+                409, "靶场中没有唯一匹配的真人角色，多开时请设置 R5C_PLAYER"
+            )
         return {
             "map": data["map"],
             "time": data["time"],
             "query_started_ns": started,
             "received_ns": time.time_ns(),
-            **data["players"][0],
+            **players[0],
         }

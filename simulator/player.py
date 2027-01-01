@@ -1,4 +1,5 @@
 import asyncio
+import os
 import secrets
 import time
 import tomllib
@@ -10,6 +11,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from client import AUTH, PORT
 from frames import Frames, Shot, Video
 from game_input import Action, Controls, Slide
 from game_window import Game
@@ -79,7 +81,7 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         print(f"靶场 PID {game.pid} | F12 紧急停用 | Ctrl+C 退出", flush=True)
-        auth = path.parent / ".work/player.auth"
+        auth = path.parent / ".work" / AUTH
         auth.parent.mkdir(mode=0o700, exist_ok=True)
         auth.write_bytes(expected)
         guard = asyncio.create_task(supervise(game, controls))
@@ -171,7 +173,7 @@ if __name__ == "__main__":
     config = uvicorn.Config(
         create_app(),
         host="127.0.0.1",
-        port=37139,
+        port=PORT,
         access_log=False,
         timeout_graceful_shutdown=2,
     )

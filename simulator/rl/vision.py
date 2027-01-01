@@ -15,7 +15,12 @@ from actions import DX, DY, TRIGGERS
 GRID = (14, 24, 768)
 GUIDANCE = len(DX) + len(DY) + len(TRIGGERS)
 # 该客户端 cl_fovScale=1.66，基准水平 FOV 70°、4:3，按 16:9 画面换算。
-FOCAL = float(144 / np.tan(np.deg2rad(70 * 1.66 / 2)))
+# R5C_FOCAL 可按客户端日志 LOCAL_VIEW 的 fov 覆盖：144 / tan(fov / 2)。
+FOCAL = float(
+    os.environ.get("R5C_FOCAL", 144 / np.tan(np.deg2rad(70 * 1.66 / 2)))
+)
+# 每个鼠标计数对应的角度。步长短于 150 ms 时用 R5C_TURN 缩小，保持角速度不变。
+DEGREES = 0.0374 * float(os.environ.get("R5C_TURN", 1))
 
 
 class Localization(nn.Module):
@@ -31,8 +36,8 @@ class Localization(nn.Module):
         y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
         centers = torch.stack((x + 0.5 - w / 2, y + 0.5 - h / 2), dim=-1)
         self.register_buffer("centers", centers.reshape(-1, 2) * 16)
-        self.register_buffer("horizontal", torch.tensor(DX) * 0.0374)
-        self.register_buffer("vertical", torch.tensor(DY) * 0.0374)
+        self.register_buffer("horizontal", torch.tensor(DX) * DEGREES)
+        self.register_buffer("vertical", torch.tensor(DY) * DEGREES)
 
     def forward(self, grid):
         logits = self.heatmap(grid).flatten(1)
@@ -71,7 +76,9 @@ class Localization(nn.Module):
         ready = 1 - status.softmax(1)[:, :1]
 
         def prior(error, bins):
-            mean = error * confidence * ready
+            # 一步转不到位时选最大的一档。
+            limit = bins.abs().max()
+            mean = (error * confidence * ready).clamp(-limit, limit)
             width = 1.25 + 0.20 * mean.abs()
             return -((bins - mean) / width).square().clamp(max=7)
 
@@ -126,6 +133,13 @@ class Encoder:
         )
         if image is None or image.shape != (216, 384, 3):
             raise ValueError("需要 384×216 的完整靶场画面")
+        decoded = time.perf_counter()
+        grid, elapsed = self.encode_image(image)
+        return grid, round((decoded - start) * 1000, 3), elapsed
+
+    @torch.inference_mode()
+    def encode_image(self, image):
+        """216×384×3 的 RGB 数组 → patch 特征和耗时（毫秒）。"""
         # 补足 patch 倍数，保留 16:9 视野和物体比例。
         image = cv2.copyMakeBorder(image, 4, 4, 0, 0, cv2.BORDER_REPLICATE)
         decoded = time.perf_counter()
@@ -144,7 +158,7 @@ class Encoder:
         self.graph.replay()
         grid = self.output.cpu().numpy()
         elapsed = (time.perf_counter() - decoded) * 1000
-        return grid, round((decoded - start) * 1000, 3), round(elapsed, 3)
+        return grid, round(elapsed, 3)
 
 
 class MotionGrid(BaseFeaturesExtractor):

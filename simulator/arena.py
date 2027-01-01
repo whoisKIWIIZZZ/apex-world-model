@@ -22,7 +22,9 @@ class Arena:
         self.player = player
         self.bindings = player.request("config")["bindings"]
         self.handle = self.guard()["handle"]
-        self.scene = Scene(query, self.handle)
+        self.scene = Scene(
+            query, self.handle, shared=os.environ.get("R5C_SHARED") == "1"
+        )
         self.rng = random.Random(42)
         self.index = HORIZON
         self.episode = 0

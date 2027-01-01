@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>R5C 多客户端</title>
+<style>
+  body{margin:0;background:#15171a;color:#d8dade;font:14px system-ui}
+  header{padding:8px 12px;display:flex;gap:18px;align-items:center}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(560px,1fr));gap:8px;padding:0 8px 8px}
+  figure{margin:0;border:2px solid #2b2f35;background:#000}
+  figure.live{border-color:#e0a030}
+  figcaption{padding:4px 8px;background:#1d2024;display:flex;justify-content:space-between}
+  img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;cursor:crosshair}
+</style>
+<header><b>R5C 多客户端</b><span>点击画面接管键鼠，右 Alt（Option）或点窗口外退出。Esc 会发给浏览器；游戏菜单用 ` 键。</span>
+<label>画质 <input id="q" type="range" min="30" max="90" value="65"></label></header>
+<main></main>
+<script>
+const main=document.querySelector("main"),views={};
+const NAMES={ShiftLeft:"LSHIFT",ControlLeft:"LCTRL",AltLeft:"LALT",Space:"SPACE",Tab:"TAB",Enter:"ENTER",
+  Backquote:"ESC",CapsLock:"CAPSLOCK",ArrowUp:"UP",ArrowDown:"DOWN",ArrowLeft:"LEFT",ArrowRight:"RIGHT"};
+const keyName=c=>NAMES[c]||(/^Key[A-Z]$/.test(c)?c[3]:/^Digit\d$/.test(c)?c[5]:null);
+const MOUSE=["MOUSE1","MOUSE3","MOUSE2","MOUSE4","MOUSE5"];
+let active=null,held=new Set(),dx=0,dy=0,wheel=0,busy=false,dirty=false,last=0;
+function add(slot){
+  const f=document.createElement("figure");
+  f.innerHTML=`<figcaption><span>客户端 ${slot}</span><span class="s">等待画面</span></figcaption><img alt="客户端 ${slot}">`;
+  main.append(f);const v=views[slot]={f,img:f.querySelector("img"),s:f.querySelector(".s"),seq:0,shown:0,times:[]};
+  v.img.onclick=()=>{if(document.pointerLockElement!==v.img){active=slot;v.img.requestPointerLock()}};
+  pull(slot);pull(slot);
+}
+async function pull(slot){const v=views[slot];
+  for(;;){try{
+    const r=await fetch(`/frame?slot=${slot}&after=${v.seq}&q=${q.value}`);
+    if(!r.ok)throw 0;
+    const n=+r.headers.get("X-Seq"),b=await r.blob();
+    // 客户端重启后序号从头开始。
+    if(n>v.shown||n<v.shown-600){v.shown=v.seq=n;const old=v.img.src;v.img.src=URL.createObjectURL(b);
+      if(old)setTimeout(()=>URL.revokeObjectURL(old),500);
+      const t=performance.now();v.times.push(t);while(v.times[0]<t-1000)v.times.shift();
+      v.s.textContent=`帧 ${n} · 显示 ${v.times.length} fps`}
+  }catch{v.s.textContent="没有新画面";v.seq=0;await new Promise(r=>setTimeout(r,1000))}}}
+async function flush(){
+  if(!active||busy||(!dirty&&performance.now()-last<300))return;
+  busy=true;dirty=false;last=performance.now();
+  const body=JSON.stringify({slot:active,keys:[...held],dx,dy,wheel});dx=dy=wheel=0;
+  try{await fetch("/input",{method:"POST",headers:{"Content-Type":"application/json"},body})}catch{}
+  busy=false;if(dirty)flush()}
+setInterval(flush,16);
+const locked=()=>active&&document.pointerLockElement;
+document.addEventListener("pointerlockchange",()=>{
+  for(const[n,v]of Object.entries(views))v.f.classList.toggle("live",document.pointerLockElement===v.img);
+  if(!document.pointerLockElement&&active){held.clear();dirty=true;const s=active;flush().then(()=>{if(active===s&&!document.pointerLockElement)active=null})}});
+document.addEventListener("mousemove",e=>{if(locked()){dx+=e.movementX;dy+=e.movementY;dirty=true}});
+function press(name,down){if(!name)return;down?held.add(name):held.delete(name);dirty=true;flush()}
+document.addEventListener("keydown",e=>{if(!locked())return;if(e.code==="AltRight")return document.exitPointerLock();
+  e.preventDefault();if(!e.repeat)press(keyName(e.code),true)});
+document.addEventListener("keyup",e=>{if(locked()){e.preventDefault();press(keyName(e.code),false)}});
+document.addEventListener("mousedown",e=>{if(locked()){e.preventDefault();press(MOUSE[e.button],true)}});
+document.addEventListener("mouseup",e=>{if(locked()){e.preventDefault();press(MOUSE[e.button],false)}});
+document.addEventListener("contextmenu",e=>e.preventDefault());
+document.addEventListener("wheel",e=>{if(locked()){e.preventDefault();wheel-=Math.sign(e.deltaY);dirty=true}},{passive:false});
+async function scan(){try{for(const n of await(await fetch("/slots")).json())if(!views[n])add(n)}catch{}}
+scan();setInterval(scan,3000);
+</script>

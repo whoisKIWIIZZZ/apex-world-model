@@ -71,12 +71,14 @@ rows.append({time=Time(),ground=p.IsOnGround(),loot=IsValid(g),
 
 
 class Scene:
-    def __init__(self, query, handle):
+    def __init__(self, query, handle, shared=False):
+        # shared=True 允许同局还有其他玩家；默认保持单人实验的检查。
         self.query = query
+        alone = "true" if shared else "players.len()==1"
         self.start = f"""
         array rows; array<entity> players=GetPlayerArray();
         foreach(entity p in players) {{
-            if (GetMapName()!="{RANGE}" || players.len()!=1 || p.IsBot()
+            if (GetMapName()!="{RANGE}" || !({alone}) || p.IsBot()
                 || p.GetEncodedEHandle()!={int(handle)} || !IsAlive(p)) continue;
         """
         self.read_cmd = self.command(READ)

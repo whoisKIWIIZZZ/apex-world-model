@@ -1,10 +1,13 @@
 import fcntl
 import json
+import os
 import socket
 from contextlib import contextmanager
 from pathlib import Path
 
-WORK = Path(__file__).resolve().parent / ".work"
+WORK = Path(
+    os.environ.get("R5C_WORK", Path(__file__).resolve().parent / ".work")
+)
 
 
 class Simulator:
@@ -44,7 +47,7 @@ class Simulator:
 
 
 @contextmanager
-def listen():
+def listen(simulator=Simulator):
     WORK.mkdir(mode=0o700, exist_ok=True)
     WORK.chmod(0o700)
     address = WORK / "simulator.sock"
@@ -61,7 +64,7 @@ def listen():
                 conn, _ = listener.accept()
                 with conn, conn.makefile("rwb") as stream:
                     conn.settimeout(25)
-                    yield Simulator(stream)
+                    yield simulator(stream)
                     stream.write(b'{"op":"close"}\n')
                     stream.flush()
             finally:

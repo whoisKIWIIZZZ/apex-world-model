@@ -8,14 +8,16 @@ from datetime import datetime
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-AUTH_FILE = Path(os.environ.get("R5C_PLAYER_DIR", BASE)) / ".work/player.auth"
+PORT = int(os.environ.get("R5C_PLAYER_PORT", "37139"))
+AUTH = "player.auth" if PORT == 37139 else f"player-{PORT}.auth"
+AUTH_FILE = Path(os.environ.get("R5C_PLAYER_DIR", BASE)) / ".work" / AUTH
 
 
 class Player(AbstractContextManager):
     def __init__(self):
         self.auth = AUTH_FILE.read_text(encoding="ascii").strip()
         self.service = http.client.HTTPConnection(
-            "127.0.0.1", 37139, timeout=4
+            "127.0.0.1", PORT, timeout=4
         )
 
     def __exit__(self, *exc):
