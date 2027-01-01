@@ -108,6 +108,15 @@ class Hands(threading.Thread):
             turned = self.before(stamp - self.latency)
             return tuple(a + b for a, b in zip(turned, self.offset))
 
+    def pending(self, stamp):
+        """已发出、但这一帧画面还没反映的转动（度）：向右、向下为正。"""
+        with self.lock:
+            pitch, yaw = self.before(stamp - self.latency)
+            last_pitch, last_yaw = self.angles[-1]
+            dx, dy = [sum(v) for v in zip(*self.moves)] or [0, 0]
+        k = COUNT_DEGREES * (1 + (ZOOM_TURN - 1) * self.zoom(stamp))
+        return yaw - last_yaw + dx * k, last_pitch - pitch + dy * k
+
     def before(self, moment):
         at = bisect.bisect_right(self.times, moment) - 1
         return self.angles[max(0, at)]

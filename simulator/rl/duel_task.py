@@ -11,6 +11,16 @@ DEADLINE = 12.0
 HORIZON = 80
 
 
+def bearing(s):
+    """对手相对准星的水平角（度），右为正。"""
+    x, y = (a - b for a, b in zip(s["target"][:2], s["eye"][:2]))
+    return (s["angles"][1] - math.degrees(math.atan2(y, x)) + 180) % 360 - 180
+
+
+def facing(s):
+    return s["visible"] and abs(bearing(s)) < 45
+
+
 def finished(start, states, step, horizon=HORIZON):
     return (
         any(s["lost"] >= 0 or not s["alive"] for s in states)
@@ -25,13 +35,21 @@ def winner(states):
     return None if a == b else int(a < b)
 
 
+def ending(states, life):
+    """回合结束时双方的奖励。超时按造成的伤害计：差一点击杀接近 0，几乎没打中接近 −10。"""
+    best = winner(states)
+    if best is None:
+        return [-10 * (1 - min(1.0, states[1 - i]["taken"] / life)) for i in range(2)]
+    return [10 if best == i else -10 for i in range(2)]
+
+
 def outcome(old, new, done, seen):
     """双方各自的即时奖励。伤害与胜负为零和，平局双方都按失败计。"""
     dealt = [new[1 - i]["taken"] - old[1 - i]["taken"] for i in range(2)]
     rewards = [(dealt[i] - dealt[1 - i]) / 50 for i in range(2)]
     for i in range(2):
-        # 每回合第一次看到对手 +1：出生时被集装箱挡住，否则探索阶段几乎没有信号。
-        if new[i]["visible"] and not seen[i]:
+        # 每回合第一次面对看得见的对手 +1；只是没有遮挡、但背对着不算。
+        if not seen[i] and facing(new[i]):
             seen[i] = True
             rewards[i] += 1
     if done:

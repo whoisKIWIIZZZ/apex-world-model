@@ -9,13 +9,17 @@ import threading
 import time
 
 import numpy as np
-from duel_env import ACTIONS, CHECK_EVERY, LIT, LocalDuel
+from duel_env import (
+    ACTIONS, CHECK_EVERY, COUNT_DEGREES, COUNTS, LIT, ZOOM_TURN, LocalDuel,
+)  # fmt: skip
 from duel_task import finished
 from sound import RATE, Recorder
 
 # 自己的位置由客户端预测，比服务端记录早约一个时钟。
 AHEAD = 0.05
 PERIOD = 1 / 60
+# 大转身的可选角度（度，右为正），一次决定后在 SEEK_HOLD 帧内转完；0 表示精细瞄准。
+SEEK, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 8
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
 EDGES = np.geomspace(60, RATE / 2, BANDS + 1)
@@ -87,7 +91,7 @@ class RealtimeDuel(LocalDuel):
             self.over.set()
 
     def observe(self):
-        """等到下一个 1/60 秒；返回双方最新画面、画面时刻、该帧视角和开镜程度、刚听到的声音、是否为重复帧。"""
+        """等到下一个 1/60 秒；返回双方最新画面、画面时刻、该帧视角、（开镜程度，未显示的转动）、刚听到的声音、是否为重复帧。"""
         now = time.monotonic()
         # 落后时从现在重新计时，不连续补步。
         self.due = max(self.due + PERIOD, now)
@@ -100,17 +104,17 @@ class RealtimeDuel(LocalDuel):
         repeated = [n == old for n, old in zip(numbers, self.frames)]
         self.frames = list(numbers)
         views = [h.view(t) for h, t in zip(self.hands, stamps)]
-        zooms = [h.zoom(t) for h, t in zip(self.hands, stamps)]
+        aims = [(h.zoom(t), *h.pending(t)) for h, t in zip(self.hands, stamps)]
         sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
-        return images, stamps, views, zooms, sounds, repeated
+        return images, stamps, views, aims, sounds, repeated
 
-    def reset(self, hidden=1.0):
+    def reset(self, hidden=1.0, facing=(0.0, 25.0)):
         if self.round % CHECK_EVERY == 0:
             self.ensure_damage()
             self.calibrate()
         self.release()
         self.round += 1
-        self.scene.reset(self.round % 2, hidden)
+        self.scene.reset(self.round % 2, hidden, facing)
         time.sleep(0.7)
         self.scene.highlight(True)
         time.sleep(0.35)
@@ -131,6 +135,10 @@ class RealtimeDuel(LocalDuel):
         for hand, action in zip(self.hands, actions):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
             aim = ("aim",) if action[4] else ()
+            if seek := SEEK[action[5]]:
+                # 大转身：把整个角度平均分到 SEEK_HOLD 帧，期间不用精细转动。
+                scale = 1 + (ZOOM_TURN - 1) * hand.zoom(time.monotonic())
+                dx = seek / SEEK_HOLD / (COUNT_DEGREES * scale * COUNTS)
             hand.set((*move, *aim, key), dx, dy)
 
     def finish(self):

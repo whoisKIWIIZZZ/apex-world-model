@@ -4,11 +4,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "rl"))
-from duel_task import finished, label, outcome, winner  # noqa: E402
+from duel_task import bearing, ending, facing, finished, label, outcome, winner  # noqa: E402
 
 
 def state(**kw):
-    return dict(dict(time=0.0, alive=True, lost=-1.0, taken=0.0, visible=False, clip=30), **kw)
+    return dict(dict(time=0.0, alive=True, lost=-1.0, taken=0.0, visible=False, clip=30, angles=(0, 0, 0), eye=(0, 0, 0), target=(100, 0, 0)), **kw)
 
 
 class DuelTaskTest(unittest.TestCase):
@@ -30,6 +30,18 @@ class DuelTaskTest(unittest.TestCase):
         now = [state(visible=True), state(visible=True)]
         self.assertEqual(outcome(now, now, False, seen), [1, 0])
         self.assertEqual(outcome(now, now, False, seen), [0, 0])
+
+    def test_timeout_is_graded_by_damage(self):
+        near, one = ending([state(taken=10.0), state(taken=199.0)], 200)
+        self.assertGreater(near, -0.1)
+        self.assertAlmostEqual(one, -9.5)
+        self.assertEqual(ending([state(lost=1.0, taken=200.0), state(taken=190.0)], 200), [-10, 10])
+
+    def test_facing_needs_sight_and_direction(self):
+        self.assertAlmostEqual(bearing(state(target=(0, -100, 0))), 90)  # yaw 0 时 −y 在右侧
+        self.assertTrue(facing(state(visible=True)))
+        self.assertFalse(facing(state(visible=True, angles=(0, 180, 0))))
+        self.assertFalse(facing(state()))
 
     def test_finished(self):
         self.assertFalse(finished(0.0, [state(time=1.0), state()], 5))

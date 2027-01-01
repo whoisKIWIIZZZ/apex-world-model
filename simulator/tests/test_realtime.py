@@ -1,12 +1,14 @@
 import sys
+import threading
+import types
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "linux"), str(ROOT)]
 import numpy as np  # noqa: E402
-from duel_env import Hands  # noqa: E402
-from realtime_env import BANDS, WINDOW, frame_state, moment, spectrum  # noqa: E402
+from duel_env import COUNT_DEGREES, COUNTS, Hands  # noqa: E402
+from realtime_env import BANDS, SEEK, SEEK_HOLD, WINDOW, RealtimeDuel, frame_state, moment, spectrum  # noqa: E402
 
 from duel_scene import SIDES, DuelScene  # noqa: E402
 
@@ -31,6 +33,23 @@ class RealtimeTest(unittest.TestCase):
         hand.latency, hand.aims = 0.0, [(0.0, False), (1.0, True), (2.0, False)]
         for t, z in ((0.5, 0), (1.125, 0.5), (1.9, 1), (2.125, 0.5), (3, 0)):
             self.assertAlmostEqual(hand.zoom(t), z)
+
+    def test_pending_is_what_the_frame_has_not_shown(self):
+        hand = Hands.__new__(Hands)
+        hand.lock, hand.latency, hand.aims = threading.Lock(), 0.02, [(0.0, False)]
+        hand.times, hand.angles = [0.0, 1.0, 1.05], [(0, 0), (1, -2), (1, -5)]
+        hand.moves = [(10, 0)]
+        right, down = hand.pending(1.04)  # 第一次转动已显示，第二次还没有
+        self.assertAlmostEqual(right, 3 + 10 * COUNT_DEGREES)
+        self.assertAlmostEqual(down, 0)
+
+    def test_big_turn_reaches_the_chosen_angle(self):
+        sent = []
+        hand = types.SimpleNamespace(zoom=lambda t: 0.0, set=lambda keys, dx, dy: sent.append(round(dx * COUNTS)))
+        env = types.SimpleNamespace(hands=[hand])
+        for _ in range(SEEK_HOLD):
+            RealtimeDuel.act(env, [[0, 1, 0, 3, 0, SEEK.index(-90)]])
+        self.assertAlmostEqual(sum(sent) * COUNT_DEGREES, -90, delta=1)
 
     def test_spectrum_tells_left_from_right(self):
         tone = np.sin(np.arange(WINDOW) * 0.3)

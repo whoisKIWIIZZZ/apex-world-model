@@ -48,6 +48,19 @@ class Localization(nn.Module):
         self.register_buffer("horizontal", torch.tensor(DX) * DEGREES)
         self.register_buffer("vertical", torch.tensor(DY) * DEGREES)
 
+    def point(self, grid, focal):
+        """对手方向（度，右、下为正）、热图置信度、扳机类别。"""
+        logits, status = self(grid)
+        # 在预测峰值附近计算亚 patch 中心。低置信度区域对动作分布影响较小。
+        peak = self.centers[logits.argmax(1)]
+        distance = (self.centers - peak[:, None]).square().sum(-1)
+        weights = (logits - distance / (2 * 24**2)).softmax(-1)
+        x, y = (weights @ self.centers).split(1, dim=1)
+        confidence = logits.softmax(-1).amax(1, keepdim=True) * 6
+        yaw = torch.rad2deg(torch.atan(x / focal))
+        pitch = torch.rad2deg(torch.atan(y / torch.sqrt(focal**2 + x.square())))
+        return yaw, pitch, confidence.clamp(max=1), status
+
     def forward(self, grid):
         logits = self.heatmap(grid).flatten(1)
         # 屏幕中央的拾取提示、右下角手持武器与弹药栏。
@@ -68,25 +81,18 @@ class Localization(nn.Module):
         )
 
     @torch.no_grad()
-    def guidance(self, grid, zoom=None):
-        """zoom 为每幅画面的开镜程度，形状 (N, 1)；没有开镜动作时省略。"""
+    def guidance(self, grid, zoom=None, pending=None):
+        """zoom 为每幅画面的开镜程度，形状 (N, 1)；没有开镜动作时省略。
+
+        pending 为已发出但画面尚未反映的转动（度，右、下为正），从误差里扣掉，
+        否则延迟期间会重复修正同一个误差。
+        """
         zoom = grid.new_zeros(len(grid), 1) if zoom is None else zoom
         focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
         turn = 1 + (ZOOM_TURN - 1) * zoom
-        logits, status = self(grid)
-        # 在预测峰值附近计算亚 patch 中心。低置信度区域对动作分布影响较小。
-        peak = self.centers[logits.argmax(1)]
-        distance = (self.centers - peak[:, None]).square().sum(-1)
-        weights = (logits - distance / (2 * 24**2)).softmax(-1)
-        xy = weights @ self.centers
-        confidence = (logits.softmax(-1).amax(1, keepdim=True) * 6).clamp(
-            max=1
-        )
-        x, y = xy.split(1, dim=1)
-        yaw = torch.rad2deg(torch.atan(x / focal))
-        pitch = torch.rad2deg(
-            torch.atan(y / torch.sqrt(focal**2 + x.square()))
-        )
+        yaw, pitch, confidence, status = self.point(grid, focal)
+        if pending is not None:
+            yaw, pitch = yaw - pending[:, :1], pitch - pending[:, 1:]
         ready = 1 - status.softmax(1)[:, :1]
 
         def prior(error, bins):
@@ -98,7 +104,7 @@ class Localization(nn.Module):
             return -((bins - mean) / width).square().clamp(max=7)
 
         trigger = torch.cat(
-            (status.log_softmax(1).clamp(min=-6), torch.full_like(x, -4)), 1
+            (status.log_softmax(1).clamp(min=-6), torch.full_like(yaw, -4)), 1
         )
         return torch.cat(
             (
@@ -226,10 +232,10 @@ class MotionGrid(BaseFeaturesExtractor):
             nn.Tanh(),
         )
 
-    def forward(self, obs, zoom=None):
+    def forward(self, obs, zoom=None, pending=None):
         # 复用上一帧特征，每个动作只运行一次冻结的视觉编码器。
         previous, current = self.project(obs).unbind(1)
         pair = torch.cat((current, current - previous), dim=-1)
         motion = self.spatial(pair.permute(0, 3, 1, 2))
-        guidance = self.localizer.guidance(obs[:, 1], zoom)
+        guidance = self.localizer.guidance(obs[:, 1], zoom, pending)
         return torch.cat((motion, guidance), dim=1)

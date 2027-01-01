@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 umask 077
 mkdir -p runs
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-# 一步 16.7 ms，每步转角取 150 ms 时的九分之一；画面延迟约两帧，每步只修正三成误差。
+# 一步 16.7 ms，每步转角取 150 ms 时的九分之一；已发出而未显示的转动会从误差里扣除，每步修正六成。
 export R5C_FOCAL="${R5C_FOCAL:-83.27}" R5C_TURN="${R5C_TURN:-0.111111}"
-export R5C_GAIN="${R5C_GAIN:-0.3}" R5C_SCALE="${R5C_SCALE:-2}"
+export R5C_GAIN="${R5C_GAIN:-0.6}" R5C_SCALE="${R5C_SCALE:-2}"
 exec "${R5C_PYTHON:-python3}" -B -u duel_realtime.py

@@ -171,7 +171,8 @@ class DuelScene:
             for a, (bx, by, yaw) in zip((x + half, x - half), SIDES)
         )
 
-    def reset(self, swap, hidden=1.0):
+    def reset(self, swap, hidden=1.0, facing=(0.0, 25.0)):
+        """facing：出生朝向偏离对手的角度范围（度），左右随机。"""
         bodies = []
         sides = self.spawns(hidden)
         for i in range(2):
@@ -182,7 +183,7 @@ class DuelScene:
                                 f"{y + self.rng.uniform(-30, 30) * hidden:.1f}")
                 .replace("RESERVE", str(RESERVE))
                 .replace("FLOOR", str(FLOOR))
-                .replace("YAW", f"{yaw + self.rng.uniform(-25, 25):.1f}")
+                .replace("YAW", f"{yaw + self.rng.choice((-1, 1)) * self.rng.uniform(*facing):.1f}")
                 .replace("ARMOR_ITEM", ARMOR)
                 .replace("MODS_LIST", MODS)
                 .replace("HEALTH)", f"{HEALTH})")
