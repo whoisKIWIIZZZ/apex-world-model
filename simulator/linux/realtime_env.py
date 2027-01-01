@@ -25,6 +25,9 @@ SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 8, 14
 PRESS = 12  # 拾取、换弹键每 12 帧点按一次
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
+# 准星平滑：每次选的转动不在一帧内发完，而是按指数衰减摊到之后几帧，总角度不变。
+# 每帧发出剩余量的 SMOOTH（0.3 约合 40 ms 的平均延迟）；1 为不平滑。
+SMOOTH = float(os.environ.get("R5C_SMOOTH", 0.3))
 EDGES = np.geomspace(60, RATE / 2, BANDS + 1)
 _bins = np.fft.rfftfreq(WINDOW, 1 / RATE)
 # 低频段比一个频点还窄时取最近的频点。
@@ -69,6 +72,7 @@ class RealtimeDuel(LocalDuel):
         self.size = size
         self.cameras = [Camera(c, size) for c in self.clients]
         self.ears = [Recorder(folder, n) for n in (1, 2)]
+        self.owed = [[0.0, 0.0], [0.0, 0.0]]  # 已选定、尚未发出的转动（右、下）
         self.due = 0.0
         self.beat = Path(folder) / "training"  # 网页据此判断是否在训练
         self.beats = 0
@@ -112,7 +116,13 @@ class RealtimeDuel(LocalDuel):
         repeated = [n == old for n, old in zip(numbers, self.frames)]
         self.frames = list(numbers)
         views = [h.view(t) for h, t in zip(self.hands, stamps)]
-        aims = [(h.zoom(t), *h.pending(t)) for h, t in zip(self.hands, stamps)]
+        aims = []
+        for h, t, owed in zip(self.hands, stamps, self.owed):
+            # 平滑后还没发出的部分也算“画面尚未反映的转动”，否则会重复修正、来回过冲。
+            zoom = h.zoom(t)
+            k = COUNTS * COUNT_DEGREES * (1 + (ZOOM_TURN - 1) * zoom)
+            right, down = h.pending(t)
+            aims.append((zoom, right + owed[0] * k, down + owed[1] * k))
         sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
         return images, stamps, views, aims, sounds, repeated
 
@@ -122,6 +132,7 @@ class RealtimeDuel(LocalDuel):
             self.ensure_damage()
             self.calibrate()
         self.release()
+        self.owed = [[0.0, 0.0], [0.0, 0.0]]
         self.round += 1
         self.loot, self.deadline = loot is not None, DEADLINE if loot is None else LOOT_DEADLINE
         if self.loot:
@@ -146,7 +157,7 @@ class RealtimeDuel(LocalDuel):
 
     def act(self, actions, k, armed=(True, True)):
         """k 为回合内的步数，决定大转身进行到哪里；armed 为策略自己判断的“能不能打”。"""
-        for hand, action, ready in zip(self.hands, actions, armed):
+        for hand, action, ready, owed in zip(self.hands, actions, armed, self.owed):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
             aim = ("aim",) if action[4] and ready else ()
             if ready and key == "interact" or not ready and key == "attack":
@@ -157,7 +168,18 @@ class RealtimeDuel(LocalDuel):
                 # 大转身：把整个角度平均分到 SEEK_MOVE 帧，期间不用精细转动。
                 scale = 1 + (ZOOM_TURN - 1) * hand.zoom(time.monotonic())
                 dx = (k % SEEK_HOLD < SEEK_MOVE) * seek / SEEK_MOVE / (COUNT_DEGREES * scale * COUNTS)
-            hand.set((*move, *aim, key), dx, dy)
+                owed[0] = 0.0
+            else:
+                dx = self.ease(owed, 0, dx)
+            hand.set((*move, *aim, key), dx, self.ease(owed, 1, dy))
+
+    @staticmethod
+    def ease(owed, axis, wanted):
+        """加入新选的转动，返回这一帧发出的量（鼠标计数取整，余数留到下一帧）。"""
+        owed[axis] += wanted
+        sent = round(owed[axis] * SMOOTH * COUNTS) / COUNTS
+        owed[axis] -= sent
+        return sent
 
     def finish(self):
         self.over.set()

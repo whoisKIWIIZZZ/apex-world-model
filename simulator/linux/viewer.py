@@ -25,20 +25,36 @@ SLOTS = 60
 ALIVE = 3.0  # 超过这么多秒没有新画面算掉线
 BEAT = 30.0  # 训练程序每秒左右碰一次 training 文件；超过这么久没碰算没在训练
 WATCH = """<!doctype html><meta charset="utf-8"><title>R5C 直播</title>
-<style>body{margin:0;background:#111;height:100vh;display:grid;place-items:center;overflow:hidden}
-img{max-width:100vw;max-height:100vh}
+<style>body{margin:0;background:#111;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+#grid{flex:1;min-height:0;display:grid;gap:4px}
+#grid img{width:100%;height:100%;object-fit:contain;min-width:0;min-height:0;cursor:zoom-in}
 #idle{position:fixed;inset:0;display:none;place-items:center;pointer-events:none;
 font:900 16vw system-ui;color:#ff3b30;text-shadow:0 0 .08em #000,0 0 .2em #000}
-#who{position:fixed;left:0;right:0;bottom:0;padding:8px 14px;background:#000a;color:#ddd;font:16px system-ui}
-b{color:#ff3b30}</style><img src="/stream" alt="直播"><div id="idle">没开始训</div><div id="who"></div>
+#who{padding:8px 14px;background:#000;color:#ddd;font:16px system-ui}
+b{color:#ff3b30}</style><div id="grid"></div><div id="idle">没开始训</div><div id="who"></div>
 <script>
+// ?train=0：这个房间不训练，不显示大字。点画面放大，再点还原。
+const train=new URLSearchParams(location.search).get("train")!=="0";
+let slots=[],big=0,key="";
+function draw(){
+ const show=big?[big]:slots,now=show.join();if(now===key)return;key=now;
+ grid.querySelectorAll("img").forEach(i=>{i.onerror=null;i.src=""});grid.replaceChildren();
+ // 选画面最大的排法
+ let best=1,size=0;
+ for(let c=1;c<=show.length;c++){const r=Math.ceil(show.length/c),w=Math.min(innerWidth/c,(innerHeight-40)/r*16/9);if(w>size){size=w;best=c}}
+ grid.style.gridTemplateColumns="repeat("+best+",minmax(0,1fr))";
+ grid.style.gridAutoRows="minmax(0,1fr)";
+ for(const n of show){const i=new Image,url="/stream?slot="+n+"&w="+(show.length>4?640:1280)+"&q="+(big?90:80);
+  i.onerror=()=>setTimeout(()=>{if(i.isConnected)i.src=url+"&t="+Date.now()},2000);
+  i.onclick=()=>{big=big?0:n;draw()};i.src=url;grid.append(i)}
+}
+addEventListener("resize",()=>{key="";draw()});
 async function tick(){let t;try{const s=await(await fetch("/status")).json();
-idle.style.display=s.training?"none":"grid";
-t=(s.training?"训练中":"<b>没在训练</b>")+" · "+(s.clients.length?s.clients.map(c=>c.alive?c.slot+" 号在线":"<b>"+c.slot+" 号已掉线</b>").join(" · "):"<b>没有客户端</b>")}
-catch{idle.style.display="grid";t="<b>连不上服务器</b>"}who.innerHTML=t}
+slots=s.clients.map(c=>c.slot);if(big&&!slots.includes(big))big=0;draw();
+idle.style.display=s.training||!train?"none":"grid";
+t=(train?(s.training?"训练中":"<b>没在训练</b>")+" · ":"")+(slots.length?s.clients.map(c=>c.alive?c.slot+" 号在线":"<b>"+c.slot+" 号已掉线</b>").join(" · "):"<b>没有客户端</b>")+" · 点画面放大"}
+catch{idle.style.display=train?"grid":"none";t="<b>连不上服务器</b>"}who.innerHTML=t}
 tick();setInterval(tick,2000);
-// 直播断开后自动重连。
-document.querySelector("img").onerror=e=>setTimeout(()=>e.target.src="/stream?"+Date.now(),2000);
 </script>""".encode()
 PAGE = (Path(__file__).parent / "viewer.html").read_bytes()
 
@@ -135,11 +151,17 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": "not found"}, 404)
 
     def stream(self, args):
-        """只读直播：所有客户端拼成网格，单条连接连续推送；掉线的位置留黑。"""
+        """只读直播：一个客户端一条连接，连续推送；掉线时变黑。"""
         import numpy as np
 
-        pause = 1 / min(60, max(1, int(args.get("fps", 30))))
-        quality = min(95, max(20, int(args.get("q", 60))))
+        try:
+            client = watch[int(args["slot"])]
+            pause = 1 / min(60, max(1, int(args.get("fps", 30))))
+            quality = min(95, max(20, int(args.get("q", 80))))
+            wide = min(1280, max(160, int(args.get("w", 1280))))
+        except (KeyError, ValueError) as exc:
+            return self.json({"error": str(exc)}, 400)
+        size = (wide, wide * 9 // 16)
         self.send_response(200)
         self.send_header(
             "Content-Type", "multipart/x-mixed-replace; boundary=frame"
@@ -150,22 +172,14 @@ class Handler(BaseHTTPRequestHandler):
         due = time.monotonic()
         try:
             while True:
-                images = []
-                for c in watch.values():
-                    if not c.path.exists():
-                        continue
-                    try:
-                        if frame_age(c) > ALIVE:
-                            raise TimeoutError
-                        images.append(c.frames.read(size=(640, 360), timeout=0.2)[2])
-                    except (OSError, ValueError, TimeoutError):
-                        images.append(np.zeros((360, 640, 3), np.uint8))
-                if not images:
-                    images.append(np.zeros((360, 640, 3), np.uint8))
-                wide = int(np.ceil(len(images) ** 0.5))
-                images += [np.zeros((360, 640, 3), np.uint8)] * (-len(images) % wide)
-                rows = [np.hstack(images[i : i + wide]) for i in range(0, len(images), wide)]
-                body = jpeg(np.vstack(rows), quality)
+                try:
+                    if frame_age(client) > ALIVE:
+                        raise TimeoutError
+                    # 原尺寸不缩放，保持清晰。
+                    image = client.frames.read(size=None if wide == 1280 else size, timeout=0.2)[2]
+                except (OSError, ValueError, TimeoutError):
+                    image = np.zeros((size[1], size[0], 3), np.uint8)
+                body = jpeg(image, quality)
                 self.wfile.write(
                     b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                     + str(len(body)).encode() + b"\r\n\r\n" + body + b"\r\n"

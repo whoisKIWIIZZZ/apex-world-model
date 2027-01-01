@@ -23,7 +23,7 @@ from torch import nn
 from torch.distributions import Categorical
 
 from duel_task import STEADY, ACTIONS, ending, facing, goods, label, looted, outcome, winner
-from vision import ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Encoder, MotionGrid
+from vision import DEGREES, ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Encoder, MotionGrid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
 from realtime_env import BANDS, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
@@ -41,6 +41,10 @@ HEARD = 30  # 听最近 30 步（0.5 秒）
 BACK = 3  # 运动特征与 3 帧（50 ms）前的画面比较
 CAPACITY = 7000  # 一批最多保存的画面数，约 14 GB 显存
 BATCH_FRAMES = 4000
+# 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
+SHAKE = float(os.environ.get("R5C_SHAKE", 0.002))
+ENTROPY = (0.008, 0.002, 0.002, 0.008, 0.008, 0.008)
+TURNS = [[c * DEGREES for c in h] for h in ACTIONS[1:3]]
 LONGEST = 2600  # 一回合最多的画面数（捡枪任务 20 秒）
 LOOT_SHARE = float(os.environ.get("R5C_LOOT", 0))  # 空手出生、自己捡枪和子弹的回合比例
 SPRINT = ACTIONS[0].index(("forward", "sprint"))
@@ -409,6 +413,14 @@ class Trainer:
                 tracks[i]["reward"][-1] += r
             for i, r in enumerate(looted(a, b) if loot else ()):
                 tracks[i]["reward"][-1] += r
+        for track in tracks:
+            act = np.array(track["act"])
+            turn = np.stack([np.array(TURNS[n])[act[:, n + 1]] for n in (0, 1)], 1)
+            turn[act[:, 5] > 0, 0] = 0  # 大转身期间精细水平转动不生效
+            shake = np.abs(np.diff(turn, axis=0, prepend=turn[:1])).sum(1)
+            track["reward"] = list(np.array(track["reward"]) - SHAKE * shake)
+            way = np.sign(turn[:, 0])
+            track["flips"] = float((way[1:] * way[:-1] < 0).mean() * 60)
         best, closing = winner(final), ending(final, LIFE)
         for i, track in enumerate(tracks):
             track["reward"][-1] += closing[i]
@@ -454,7 +466,7 @@ class Trainer:
         got = [[next((round(st[i]["time"] - clock, 1) for _, st in env.history if st[i]["stage"] >= n), None) for i in range(2)] for n in (1, 2)]
         metrics = dict(
             round=self.round, loot=loot, stash=round(self.stash, 2), gun_s=got[0] if loot else None, ammo_s=got[1] if loot else None, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
-            spin=spin, hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
+            spin=spin, flips=[round(t["flips"], 1) for t in tracks], hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
             elapsed=round(final[0]["time"] - env.start, 2),
             hz=round(k / (final[0]["time"] - env.start), 1),
             damage=[round(final[1 - i]["taken"]) for i in range(2)],
@@ -546,10 +558,10 @@ class Trainer:
                 heads, value = self.agent(torch.stack((self.bank[old[ids]], self.bank[now[ids]]), 1), self.sounds[now[ids]], self.zooms[now[ids]], self.memories[now[ids]], self.allowed[now[ids]])
                 m = mask[ids]
                 new = sum(h.log_prob(act[ids, j]) * m[:, j] for j, h in enumerate(heads))
-                entropy = sum((h.entropy() * m[:, j]).mean() for j, h in enumerate(heads))
+                entropy = sum(ENTROPY[j] * (h.entropy() * m[:, j]).mean() for j, h in enumerate(heads))
                 ratio = (new - logp[ids]).exp()
                 gain = torch.min(ratio * adv[ids], ratio.clamp(0.8, 1.2) * adv[ids]).mean()
-                loss = -gain + 0.5 * nn.functional.mse_loss(value, target[ids]) - 0.008 * entropy
+                loss = -gain + 0.5 * nn.functional.mse_loss(value, target[ids]) - entropy
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.agent.parameters(), 0.5)
