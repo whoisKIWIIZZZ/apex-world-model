@@ -21,7 +21,7 @@ AHEAD = 0.05
 PERIOD = 1 / 60
 # 大转身的可选角度（度，右为正），0 表示精细瞄准。
 # 前 SEEK_MOVE 帧转完，余下几帧停住，等画面稳定后再决定下一次。
-SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 8, 14
+SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 24, 30
 PRESS = 12  # 拾取、换弹键每 12 帧点按一次
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
@@ -177,7 +177,11 @@ class RealtimeDuel(LocalDuel):
     def ease(owed, axis, wanted):
         """加入新选的转动，返回这一帧发出的量（鼠标计数取整，余数留到下一帧）。"""
         owed[axis] += wanted
-        sent = round(owed[axis] * SMOOTH * COUNTS) / COUNTS
+        left = owed[axis] * COUNTS
+        count = round(left * SMOOTH)
+        if not count and abs(left) >= 1:
+            count = 1 if left > 0 else -1  # 微调：剩下的够一个计数就发出去
+        sent = count / COUNTS
         owed[axis] -= sent
         return sent
 

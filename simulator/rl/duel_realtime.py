@@ -42,7 +42,7 @@ BACK = 3  # 运动特征与 3 帧（50 ms）前的画面比较
 CAPACITY = 7000  # 一批最多保存的画面数，约 14 GB 显存
 BATCH_FRAMES = 4000
 # 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
-SHAKE = float(os.environ.get("R5C_SHAKE", 0.002))
+SHAKE = float(os.environ.get("R5C_SHAKE", 0.006))
 ENTROPY = (0.008, 0.002, 0.002, 0.008, 0.008, 0.008)
 TURNS = [[c * DEGREES for c in h] for h in ACTIONS[1:3]]
 LONGEST = 2600  # 一回合最多的画面数（捡枪任务 20 秒）

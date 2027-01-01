@@ -77,6 +77,13 @@ class RealtimeTest(unittest.TestCase):
             sent.append(RealtimeDuel.ease(owed, 0, 640 if k == 0 else 0))
         self.assertAlmostEqual(sum(sent) * COUNTS, 640 * COUNTS, delta=2)
         self.assertEqual(sent, sorted(sent, reverse=True))  # 单调衰减，不回摆
+        # 微调不会被平滑吃掉：剩余始终不足一个计数。
+        owed = [0.0, 0.0]
+        for _ in range(50):
+            RealtimeDuel.ease(owed, 0, 0.6 / COUNTS)
+        for _ in range(10):
+            RealtimeDuel.ease(owed, 0, 0)
+        self.assertLess(abs(owed[0] * COUNTS), 1)
         owed, shaky = [0.0, 0.0], [640 * (-1) ** k for k in range(60)]
         calm = [RealtimeDuel.ease(owed, 0, x) for x in shaky]
         self.assertLess(np.abs(calm[5:]).mean(), 0.25 * 640)

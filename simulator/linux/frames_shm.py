@@ -27,13 +27,15 @@ class Frames:
         """最新一帧的单调时钟（纳秒）。"""
         return SLOT.unpack_from(self.map, HEAD.size + SLOT.size * (self.latest % self.slots))[2]
 
-    def read(self, after: int = 0, timeout: float = 2.0, size=None):
+    def read(self, after: int = 0, timeout: float = 2.0, size=None, raw=False):
         """返回 (序号, 单调时钟纳秒, H×W×3 RGB)；只接受序号大于 after 的完整帧。
 
         size=(宽, 高) 时先缩放再换通道顺序，比处理整幅画面快。
+        raw=True 时第三项为 (宽, 高, 像素格式名, 原始字节)，不做任何转换，供视频编码用。
         """
         import numpy as np
 
+        plain = raw
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             n = self.latest
@@ -47,6 +49,10 @@ class Frames:
                 raw = self.map[start : start + stride * h]
                 # 拷贝期间槽位可能被新帧覆盖，核对后才能使用。
                 if SLOT.unpack_from(self.map, at)[:2] == (n, n):
+                    if plain:
+                        if stride != w * 4:
+                            raw = b"".join(raw[k * stride : k * stride + w * 4] for k in range(h))
+                        return n, stamp, (w, h, "bgra" if fmt in BGR else "rgba", raw)
                     image = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
                     if size:
                         import cv2
