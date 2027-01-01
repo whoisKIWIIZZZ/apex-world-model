@@ -213,7 +213,7 @@ class LocalDuel:
                 gray = cv2.cvtColor(image[30:100], cv2.COLOR_RGB2GRAY)
                 frames[i].append((stamp / 1e9, gray.astype(np.float32)))
 
-        threads = [threading.Thread(target=grab, args=(i,)) for i in (0, 1)]
+        threads = [threading.Thread(target=grab, args=(i,)) for i in range(len(self.clients))]
         for t in threads:
             t.start()
         rng, side, reads = random.Random(1), 1, []

@@ -72,6 +72,9 @@ class Slot:
         import layout
         from relay import layout as packaged
 
+        if REMOTE:
+            redirect_scripts()
+
         for module in (layout, packaged):
             module.CLIENT_EXE = self.tree / "r5apex_dx12.local.exe"
             module.GAMEINFO = self.tree / "GameInfo_Retail.txt"
@@ -272,6 +275,22 @@ def patch_process(pid: int, port: int, queue: str) -> None:
         k.CloseHandle(handle)
 
 
+# 加入另一台机器上的服务端：R5C_REMOTE=<游戏端口>,<脚本端口>，由 linux/remote.py 转发。
+REMOTE = [int(v) for v in os.environ.get("R5C_REMOTE", "").split(",") if v]
+
+
+def redirect_scripts() -> None:
+    """R5C 的脚本查询固定连 37019；加入远程服务端时换成转发端口。"""
+    original = socket.create_connection
+
+    def connect(address, *args, **kwargs):
+        if address == ("127.0.0.1", 37019):
+            address = ("127.0.0.1", REMOTE[1])
+        return original(address, *args, **kwargs)
+
+    socket.create_connection = connect
+
+
 class PortSocket(socket.socket):
     """把中转程序写死的本地端口换成本客户端的端口。"""
 
@@ -281,6 +300,11 @@ class PortSocket(socket.socket):
         if address == ("127.0.0.1", BASE_PORT):
             address = ("127.0.0.1", self.port)
         super().bind(address)
+
+    def connect(self, address):
+        if REMOTE and address == ("127.0.0.1", 37132):
+            address = ("127.0.0.1", REMOTE[0])
+        super().connect(address)
 
 
 class SocketModule:

@@ -133,7 +133,7 @@ class Desk(threading.Thread):
                 button(name, False)
                 self.held.remove(name)
         if not hwnd:
-            return {"ok": False, "error": "该桌面上没有游戏窗口"}
+            return {"ok": False, "gone": True, "error": "该桌面上没有游戏窗口"}
         for name in keys:
             if name not in self.held:
                 button(name, True)
@@ -173,6 +173,11 @@ class Desk(threading.Thread):
                     if not user.SwitchDesktop(self.desk):
                         raise c.WinError(c.get_last_error())
                     answer = self.apply(message)
+                if answer.get("gone"):
+                    # 客户端重启后桌面会重建；换一个线程绑定新桌面（旧线程的归属改不掉）。
+                    with lock:
+                        if desks.get(self.slot) is self:
+                            del desks[self.slot]
                 reply.put(answer)
             except Exception as exc:
                 reply.put({"ok": False, "error": str(exc)})

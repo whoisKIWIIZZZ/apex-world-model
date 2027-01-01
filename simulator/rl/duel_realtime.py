@@ -43,6 +43,7 @@ BACK = 3  # 运动特征与 3 帧（50 ms）前的画面比较
 CAPACITY = 7000  # 一批最多保存的画面数，约 14 GB 显存
 BATCH_FRAMES = 4000
 # 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
+RIVAL = os.environ.get("R5C_RIVAL") == "1"  # 对手是真人：只用策略一方（下标 0）的轨迹训练
 SHAKE = float(os.environ.get("R5C_SHAKE", 0.006))
 ENTROPY = (0.008, 0.002, 0.002, 0.008, 0.008, 0.008)
 TURNS = [[c * DEGREES for c in h] for h in ACTIONS[1:3]]
@@ -300,7 +301,7 @@ class Trainer:
         # 新手教程：从第几课开始（0 起）；不设则按固定比例混合各类回合。
         self.course = Course(int(os.environ["R5C_COURSE"])) if "R5C_COURSE" in os.environ else None
         self.initial = copy.deepcopy(self.agent).eval()
-        self.optimizer = torch.optim.Adam(self.agent.parameters(), 3e-4, eps=1e-5)
+        self.optimizer = torch.optim.Adam(self.agent.parameters(), float(os.environ.get("R5C_LR", 3e-4)), eps=1e-5)
         self.bank = torch.empty((CAPACITY, *GRID), dtype=torch.bfloat16, device="cuda")
         self.sounds = torch.zeros((CAPACITY, HEARD, 2 * BANDS), device="cuda")
         self.zooms = torch.zeros((CAPACITY, 3), device="cuda")
@@ -336,7 +337,7 @@ class Trainer:
         else:
             loot = side is None and self.rng.random() < LOOT_SHARE
             # 首批全为练习场地，更新前先测旧模型
-            drill = not loot and (self.drilling or (side is None and ((self.updates == 0 and not LOOT_SHARE) or self.rng.random() < DRILL_SHARE)))
+            drill = not loot and not RIVAL and (self.drilling or (side is None and ((self.updates == 0 and not LOOT_SHARE) or self.rng.random() < DRILL_SHARE)))
         still = bool(lesson and lesson.still)
         site = None
         if loot:
@@ -638,14 +639,14 @@ class Trainer:
 
     def fit(self):
         while self.steps < TOTAL:
-            if self.updates and self.updates % 3 == 0 and self.evals < self.updates // 3 and not (self.course and self.course.at < 4):
+            if self.updates and self.updates % 3 == 0 and self.evals < self.updates // 3 and not (self.course and self.course.at < 4) and not RIVAL:
                 self.evaluate()
             tracks, frames = [], 0
             while frames < BATCH_FRAMES and frames + LONGEST < CAPACITY:
                 pair, metrics = self.play(None, frames)
-                tracks += pair
+                tracks += pair[:1] if RIVAL else pair
                 frames += 2 * metrics["frames"]
-                self.steps += 2 * metrics["frames"]
+                self.steps += (1 if RIVAL else 2) * metrics["frames"]
                 print("round", json.dumps(metrics), flush=True)
             began = time.monotonic()
             row = self.update(tracks)
@@ -663,7 +664,13 @@ def main():
     encoder = Encoder()
     encoder.encode_pair([np.zeros((HEIGHT, WIDTH, 3), np.uint8)] * 2)
     RUN.mkdir(parents=True)
-    Trainer(connect((WIDTH, HEIGHT)), encoder).fit()
+    if RIVAL:
+        from rival_env import connect as meet
+
+        env = meet((WIDTH, HEIGHT))
+    else:
+        env = connect((WIDTH, HEIGHT))
+    Trainer(env, encoder).fit()
 
 
 if __name__ == "__main__":

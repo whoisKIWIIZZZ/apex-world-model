@@ -88,6 +88,7 @@ class RealtimeDuel(LocalDuel):
                 mark = time.monotonic()
                 for hand, s in zip(self.hands, states):
                     hand.correct(mark, s["angles"])
+                for s in states:
                     s["lit"] = states[0]["time"] - self.start < 0.5
                 self.history.append((mark, states))
                 if finished(self.start, states, 0, deadline=self.deadline):
