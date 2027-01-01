@@ -415,7 +415,7 @@ class Trainer:
                     (x * math.cos(yaw) + y * math.sin(yaw)) / far, math.log2(far / 300),
                 ))  # fmt: skip
         self.round += 1
-        begin = env.history[0][0]
+        begin, clock = env.history[0][0], env.history[0][1][0]["time"]  # 本机时间、服务端时间
         # 稳定面对对手（连续约 0.5 秒）的开始时刻；转圈扫过不算。
         first = []
         for i in range(2):
@@ -434,12 +434,12 @@ class Trainer:
                 print("转身达标，进入蓝箱阶段", flush=True)
         elif loot:
             # 双方各两件，8 秒内捡到的比例；六成为界调整难度。
-            quick = np.mean([any(st[i]["stage"] >= n and st[i]["time"] - begin <= 8 for _, st in env.history) for i in range(2) for n in (1, 2)])
+            quick = np.mean([any(st[i]["stage"] >= n and st[i]["time"] - clock <= 8 for _, st in env.history) for i in range(2) for n in (1, 2)])
             self.stash = float(min(1.0, max(0.0, self.stash + 0.05 * (quick - 0.6))))
         elif side is None and not drill:
             self.level = min(1.0, max(0.1, self.level + 0.04 * (max(s["taken"] for s in final) / LIFE - 0.6)))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:], [50, 95])]
-        got = [[next((round(st[i]["time"] - begin, 1) for _, st in env.history if st[i]["stage"] >= n), None) for i in range(2)] for n in (1, 2)]
+        got = [[next((round(st[i]["time"] - clock, 1) for _, st in env.history if st[i]["stage"] >= n), None) for i in range(2)] for n in (1, 2)]
         metrics = dict(
             round=self.round, loot=loot, stash=round(self.stash, 2), gun_s=got[0] if loot else None, ammo_s=got[1] if loot else None, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
             spin=spin, hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,

@@ -82,8 +82,15 @@ p.SetActiveWeaponBySlot(eActiveInventorySlot.mainHand,WEAPON_INVENTORY_SLOT_PRIM
 p.s.r5cDuel <- {foe=f.GetEncodedEHandle(),over=false,lost=-1.0,taken=0.0,hits=0,loot=false,got=true};
 """
 
-# 空手、没有子弹；枪和子弹放在地上。
+# 空手、没有子弹、背包清空；枪和子弹放在地上。
+# 背包只有 10 格，路过武器架时顺手捡的东西会把它占满，之后子弹就捡不起来了。
 LOOT = """
+array<string> refs; array<int> counts;
+foreach(item in SURVIVAL_GetPlayerInventory(p)) {
+    LootData d=SURVIVAL_Loot_GetLootDataByIndex(item.type);
+    refs.append(d.ref); counts.append(item.count);
+};
+for (int i=0;i<refs.len();i++) SURVIVAL_RemoveFromPlayerInventory(p,refs[i],counts[i]);
 foreach(int slot in [WEAPON_INVENTORY_SLOT_PRIMARY_0,WEAPON_INVENTORY_SLOT_PRIMARY_1]) {
     entity w=p.GetNormalWeapon(slot);
     if (IsValid(w)) p.TakeWeaponByEntNow(w);
