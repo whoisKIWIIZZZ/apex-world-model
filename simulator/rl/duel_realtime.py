@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
 from realtime_env import BANDS, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
 from duel_scene import HEALTH, SHIELD, SITES  # noqa: E402
 from seek import Memory  # noqa: E402
+from lessons import LESSONS, Course, score  # noqa: E402
 
 TOTAL = int(os.environ.get("R5C_TOTAL", 1_000_000))
 RUN = Path("runs") / time.strftime("rt-%Y%m%d-%H%M%S")
@@ -149,6 +150,17 @@ class Agent(nn.Module):
     def prime(self):
         """看得见要捡的东西时，初始偏好是冲过去。"""
         self.actor.weight[SPRINT, -2] = 4.0
+
+    @torch.no_grad()
+    def relearn_turning(self):
+        """忘掉准星和移动的旧习惯，回到“跟着视觉引导走”。换灵敏度后旧习惯是错的。"""
+        moves, turns = len(ACTIONS[0]), len(ACTIONS[1]) + len(ACTIONS[2])
+        seen = self.eyes.features_dim
+        rows = slice(0, moves + turns)
+        nn.init.orthogonal_(self.actor.weight[rows], 0.01)
+        self.actor.bias[rows] = 0
+        self.actor.weight[moves : moves + turns, seen - GUIDANCE : seen - GUIDANCE + turns] = torch.eye(turns, device=self.actor.weight.device)
+        self.prime()
 
     def look(self, grid, zoom):
         """(看得见的概率的 logit, 水平方向)。"""
@@ -282,6 +294,11 @@ class Trainer:
         self.agent = Agent().cuda()
         if os.environ.get("R5C_RESUME"):
             self.agent.restore(os.environ["R5C_RESUME"])
+        if os.environ.get("R5C_RELEARN") == "1":
+            self.agent.relearn_turning()
+            print("准星和移动的习惯已重置", flush=True)
+        # 新手教程：从第几课开始（0 起）；不设则按固定比例混合各类回合。
+        self.course = Course(int(os.environ["R5C_COURSE"])) if "R5C_COURSE" in os.environ else None
         self.initial = copy.deepcopy(self.agent).eval()
         self.optimizer = torch.optim.Adam(self.agent.parameters(), 3e-4, eps=1e-5)
         self.bank = torch.empty((CAPACITY, *GRID), dtype=torch.bfloat16, device="cuda")
@@ -312,9 +329,15 @@ class Trainer:
         side 不为 None 时只有该方用当前策略，另一方用初始策略。
         """
         env, bank = self.env, self.bank
-        loot = side is None and self.rng.random() < LOOT_SHARE
-        # 首批全为练习场地，更新前先测旧模型
-        drill = not loot and (self.drilling or (side is None and ((self.updates == 0 and not LOOT_SHARE) or self.rng.random() < DRILL_SHARE)))
+        index = self.course.pick(self.rng) if self.course and side is None else None
+        lesson = None if index is None else LESSONS[index]
+        if lesson:
+            loot, drill = lesson.loot, lesson.sites
+        else:
+            loot = side is None and self.rng.random() < LOOT_SHARE
+            # 首批全为练习场地，更新前先测旧模型
+            drill = not loot and (self.drilling or (side is None and ((self.updates == 0 and not LOOT_SHARE) or self.rng.random() < DRILL_SHARE)))
+        still = bool(lesson and lesson.still)
         site = None
         if loot:
             hidden, spread, site = 0.0, (0.0, 0.0), "hall"
@@ -322,7 +345,9 @@ class Trainer:
             # 场地随机，避免只在一个位置、一个方向上学会转身。
             site = str(self.rng.choice(list(SITES)))
             turn = 180.0 if side is not None or not self.drilling else self.turn
-            hidden, spread = 0.0, (max(0.0, turn - 60), turn)
+            hidden, spread = 0.0, lesson.spread if lesson else (max(0.0, turn - 60), turn)
+        elif lesson and not lesson.box:
+            hidden, spread = 0.0, lesson.spread
         else:
             hidden = 1.0 if side is not None else self.rng.uniform(max(0.0, self.level - 0.3), self.level)
             spread = (0.0, 60.0)
@@ -385,6 +410,8 @@ class Trainer:
             acts, logps = draw(self.rng, out)
             mask = np.array(masks(k))
             held = np.where(mask, acts, held)
+            if still:
+                held[:, 0], mask[0] = 0, False  # 本课不许移动
             held[sees, 5] = 0  # 转到一半看见了就停下，改用精细瞄准
             env.act(held.tolist(), k, stage == 2)
             for i, mind in enumerate(minds):
@@ -448,7 +475,7 @@ class Trainer:
             first.append(None if at is None else env.history[at][0] - begin)
         spin = [round(float(np.abs(np.array(SEEK)[np.array(t["act"])[::SEEK_HOLD, 5]]).sum() / max(1, k) * 60)) for t in tracks]
         quick = sum(t is not None and t <= 1.0 for t in first) / 2
-        if side is None and self.drilling:
+        if side is None and self.drilling and not lesson:
             hardest = self.turn >= 180
             self.turn = min(180.0, max(30.0, self.turn + 10 * (quick - 0.6)))
             self.faced.append(quick) if hardest else self.faced.clear()
@@ -460,12 +487,17 @@ class Trainer:
             # 双方各两件，8 秒内捡到的比例；六成为界调整难度。
             quick = np.mean([any(st[i]["stage"] >= n and st[i]["time"] - clock <= 8 for _, st in env.history) for i in range(2) for n in (1, 2)])
             self.stash = float(min(1.0, max(0.0, self.stash + 0.05 * (quick - 0.6))))
-        elif side is None and not drill:
+        elif side is None and not drill and (lesson is None or lesson.box):
             self.level = min(1.0, max(0.1, self.level + 0.04 * (max(s["taken"] for s in final) / LIFE - 0.6)))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:], [50, 95])]
+        if lesson:
+            grade = score(lesson, best is not None, first, self.level, self.stash)
+            if self.course.record(index, grade):
+                torch.save(self.agent.state_dict(), RUN / f"lesson{index + 1}.pt")
+                print(f"第 {index + 1} 课“{lesson.name}”通过，进入“{LESSONS[index + 1].name}”", flush=True)
         got = [[next((round(st[i]["time"] - clock, 1) for _, st in env.history if st[i]["stage"] >= n), None) for i in range(2)] for n in (1, 2)]
         metrics = dict(
-            round=self.round, loot=loot, stash=round(self.stash, 2), gun_s=got[0] if loot else None, ammo_s=got[1] if loot else None, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
+            round=self.round, lesson=None if index is None else index + 1, grade=round(self.course.mean, 2) if lesson else None, loot=loot, stash=round(self.stash, 2), gun_s=got[0] if loot else None, ammo_s=got[1] if loot else None, drill=drill, site=site, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
             spin=spin, flips=[round(t["flips"], 1) for t in tracks], hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
             elapsed=round(final[0]["time"] - env.start, 2),
             hz=round(k / (final[0]["time"] - env.start), 1),
@@ -597,7 +629,7 @@ class Trainer:
             self.optimizer.step()
             aux.append(loss.item())
         self.updates += 1
-        row = dict(step=self.steps, stage="转身" if self.drilling else "蓝箱", turn=round(self.turn), level=round(self.level, 2), updates=self.updates, kl=round(float(np.mean(kls)), 4), aim_error_deg=aim, hear_side=side, items=seen, stash=round(self.stash, 2), auxiliary_loss=round(float(np.mean(aux)), 3))
+        row = dict(step=self.steps, stage=f"第{self.course.at + 1}课 {LESSONS[self.course.at].name} {self.course.mean:.2f}" if self.course else "转身" if self.drilling else "蓝箱", turn=round(self.turn), level=round(self.level, 2), updates=self.updates, kl=round(float(np.mean(kls)), 4), aim_error_deg=aim, hear_side=side, items=seen, stash=round(self.stash, 2), auxiliary_loss=round(float(np.mean(aux)), 3))
         if not all(math.isfinite(v) for v in row.values() if isinstance(v, float)):
             raise FloatingPointError(f"更新出现非有限值：{row}")
         torch.save(self.agent.state_dict(), RUN / "next.pt")
@@ -606,7 +638,7 @@ class Trainer:
 
     def fit(self):
         while self.steps < TOTAL:
-            if self.updates and self.updates % 3 == 0 and self.evals < self.updates // 3:
+            if self.updates and self.updates % 3 == 0 and self.evals < self.updates // 3 and not (self.course and self.course.at < 4):
                 self.evaluate()
             tracks, frames = [], 0
             while frames < BATCH_FRAMES and frames + LONGEST < CAPACITY:
