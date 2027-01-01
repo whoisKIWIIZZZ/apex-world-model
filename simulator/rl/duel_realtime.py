@@ -22,12 +22,13 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from duel_task import ACTIONS, ending, facing, label, outcome, winner
+from duel_task import STEADY, ACTIONS, ending, facing, label, outcome, winner
 from vision import ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Encoder, MotionGrid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
 from realtime_env import BANDS, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
 from duel_scene import HEALTH, SHIELD  # noqa: E402
+from seek import Memory  # noqa: E402
 
 TOTAL = int(os.environ.get("R5C_TOTAL", 1_000_000))
 RUN = Path("runs") / time.strftime("rt-%Y%m%d-%H%M%S")
@@ -103,7 +104,8 @@ class Agent(nn.Module):
         eyes = self.eyes(pairs, zoom, aim[:, 1:])
         with torch.no_grad():
             sight, yaw = self.look(pairs[:, 1], zoom)
-            sight = sight.sigmoid()
+            # 扳机网络的“开火”类已经训练过，与新的可见判断取大者。
+            sight = torch.maximum(sight.sigmoid(), eyes[:, -3:-2].exp())
         # 扳机偏好里“开火”比“看不到人”高多少，就多倾向开镜。
         ready = (eyes[:, -3:-2] - eyes[:, -4:-3]).clamp(-3, 3)
         ears = self.ears(sound)
@@ -124,37 +126,11 @@ class Agent(nn.Module):
             part.copy_(value)
         print("restored", path, "新增", sorted(own.keys() - saved.keys()), flush=True)
 
-    def forward(self, pairs, sound, aim, memory):
+    def forward(self, pairs, sound, aim, memory, allowed):
         logits, value, _, _ = self.evaluate(pairs, sound, aim, memory)
+        acted, seek = logits.split([sum(ACTED), len(SEEK)], 1)
+        logits = torch.cat((acted, seek.masked_fill(~allowed, -1e9)), 1)
         return [Categorical(logits=l) for l in logits.split(HEADS, 1)], value[:, 0]
-
-
-class Memory:
-    """一名玩家的短期记忆：最后在画面里看到对手的方向，以及之后自己转了多少。
-
-    只用自己的画面输出和自己的转动，不读对手坐标。
-    """
-
-    def __init__(self):
-        self.world = self.start = None
-        self.age, self.side = 0.0, 0.0
-
-    def recall(self, yaw):
-        """yaw 为已发出的朝向（度，左为正）。"""
-        if self.start is None:
-            self.start = yaw
-        keep = 0.0 if self.world is None else math.exp(-self.age / 2)
-        right = math.radians(yaw - (self.world or 0.0))
-        turned = max(-2.0, min(2.0, (self.start - yaw) / 180))
-        return [math.sin(right) * keep, math.cos(right) * keep, keep, turned, self.side]
-
-    def note(self, seen, view, error, yaw, seek):
-        if seen:
-            self.world, self.age, self.start = view - error, 0.0, yaw
-        else:
-            self.age += 1 / 60
-        if seek:
-            self.side = math.copysign(1.0, seek)
 
 
 class Fast:
@@ -226,6 +202,7 @@ class Trainer:
         self.sounds = torch.zeros((CAPACITY, HEARD, 2 * BANDS), device="cuda")
         self.zooms = torch.zeros((CAPACITY, 3), device="cuda")
         self.memories = torch.zeros((CAPACITY, MEMORY), device="cuda")
+        self.allowed = torch.ones((CAPACITY, len(SEEK)), dtype=torch.bool, device="cuda")
         self.both = Fast(self.agent, 2)
         self.single = [Fast(self.agent, 1), Fast(self.initial, 1)]
         self.rng = np.random.default_rng(42)
@@ -295,12 +272,17 @@ class Trainer:
                     for i in range(2)
                 ])  # fmt: skip
             out = out.float().cpu().numpy().astype(np.float64)
+            sees = out[:, -2] > 0.5
+            allowed = np.array([m.allowed(s) for m, s in zip(minds, sees)])
+            self.allowed[at : at + 2] = torch.from_numpy(allowed).cuda()
+            out[:, -3 - len(SEEK) : -3][~allowed] = -1e9
             acts, logps = draw(self.rng, out[:, :-3])
             mask = np.array(masks(k))
             held = np.where(mask, acts, held)
-            env.act(held.tolist())
+            held[sees, 5] = 0  # 转到一半看见了就停下，改用精细瞄准
+            env.act(held.tolist(), k)
             for i, mind in enumerate(minds):
-                mind.note(out[i, -2] > 0.5, views[i][1], out[i, -1], yaws[i], SEEK[held[i, 5]])
+                mind.note(sees[i], views[i][1], out[i, -1], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
             now = time.monotonic()
             loop.append((now - last) * 1000)
             age.append((now - min(stamps)) * 1000)
@@ -338,7 +320,13 @@ class Trainer:
                 ))  # fmt: skip
         self.round += 1
         begin = env.history[0][0]
-        first = [next((t - begin for t, st in env.history if facing(st[i])), None) for i in range(2)]
+        # 稳定面对对手（连续约 0.5 秒）的开始时刻；转圈扫过不算。
+        first = []
+        for i in range(2):
+            good = [facing(st[i]) for _, st in env.history]
+            at = next((j for j in range(len(good) - STEADY + 1) if all(good[j : j + STEADY])), None)
+            first.append(None if at is None else env.history[at][0] - begin)
+        spin = [round(float(np.abs(np.array(SEEK)[np.array(t["act"])[::SEEK_HOLD, 5]]).sum() / max(1, k) * 60)) for t in tracks]
         quick = sum(t is not None and t <= 1.0 for t in first) / 2
         if side is None and self.drilling:
             hardest = self.turn >= 180
@@ -353,7 +341,7 @@ class Trainer:
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:], [50, 95])]
         metrics = dict(
             round=self.round, drill=drill, turn=round(spread[1]), faced=[None if t is None else round(t, 2) for t in first],
-            hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
+            spin=spin, hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
             elapsed=round(final[0]["time"] - env.start, 2),
             hz=round(k / (final[0]["time"] - env.start), 1),
             damage=[round(final[1 - i]["taken"]) for i in range(2)],
@@ -421,7 +409,7 @@ class Trainer:
         kls, size = [], 512
         for _ in range(4):
             for ids in torch.randperm(len(now), device="cuda").split(size):
-                heads, value = self.agent(torch.stack((self.bank[old[ids]], self.bank[now[ids]]), 1), self.sounds[now[ids]], self.zooms[now[ids]], self.memories[now[ids]])
+                heads, value = self.agent(torch.stack((self.bank[old[ids]], self.bank[now[ids]]), 1), self.sounds[now[ids]], self.zooms[now[ids]], self.memories[now[ids]], self.allowed[now[ids]])
                 m = mask[ids]
                 new = sum(h.log_prob(act[ids, j]) * m[:, j] for j, h in enumerate(heads))
                 entropy = sum((h.entropy() * m[:, j]).mean() for j, h in enumerate(heads))

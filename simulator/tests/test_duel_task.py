@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "rl"))
-from duel_task import bearing, ending, facing, finished, label, outcome, winner  # noqa: E402
+from duel_task import STEADY, bearing, ending, facing, finished, label, outcome, winner  # noqa: E402
 
 
 def state(**kw):
@@ -28,6 +28,8 @@ class DuelTaskTest(unittest.TestCase):
         self.assertEqual(r, [-10, -10])
         seen = [False, True]
         now = [state(visible=True), state(visible=True)]
+        for _ in range(STEADY - 1):
+            self.assertEqual(outcome(now, now, False, seen), [0, 0])
         self.assertEqual(outcome(now, now, False, seen), [1, 0])
         self.assertEqual(outcome(now, now, False, seen), [0, 0])
 

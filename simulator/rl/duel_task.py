@@ -9,6 +9,7 @@ __all__ = ["ACTIONS", "DEADLINE", "DEGREES", "HORIZON", "finished", "outcome", "
 DEGREES = 0.0374  # 一个鼠标计数对应的角度，与 vision.py 相同
 DEADLINE = 12.0
 HORIZON = 80
+STEADY = 10  # 连续这么多次服务端读数（约 0.5 秒）面对对手才算找到，转圈扫过不算
 
 
 def bearing(s):
@@ -48,10 +49,12 @@ def outcome(old, new, done, seen):
     dealt = [new[1 - i]["taken"] - old[1 - i]["taken"] for i in range(2)]
     rewards = [(dealt[i] - dealt[1 - i]) / 50 for i in range(2)]
     for i in range(2):
-        # 每回合第一次面对看得见的对手 +1；只是没有遮挡、但背对着不算。
-        if not seen[i] and facing(new[i]):
-            seen[i] = True
-            rewards[i] += 1
+        # 每回合第一次稳定面对看得见的对手 +1。seen[i] 先记连续次数，得分后为 True。
+        if seen[i] is not True:
+            seen[i] = seen[i] + 1 if facing(new[i]) else 0
+            if seen[i] >= STEADY:
+                seen[i] = True
+                rewards[i] += 1
     if done:
         best = winner(new)
         for i in range(2):

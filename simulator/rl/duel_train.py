@@ -133,7 +133,7 @@ class DuelPPO(base.RangePPO):
             round=self.round, steps=len(log), winner=best,
             elapsed=round(states[0]["time"] - start, 2),
             damage=[round(states[1 - i]["taken"]) for i in range(2)],
-            hits=[states[1 - i]["hits"] for i in range(2)], seen=list(seen),
+            hits=[states[1 - i]["hits"] for i in range(2)], seen=[s is True for s in seen],
             returns=[round(sum(t[2] for t in tracks[i]), 2) for i in range(2)],
             step_ms=np.percentile(ms, [50, 95]).round().tolist(),
         )

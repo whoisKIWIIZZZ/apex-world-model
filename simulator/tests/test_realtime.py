@@ -10,6 +10,7 @@ import numpy as np  # noqa: E402
 from duel_env import COUNT_DEGREES, COUNTS, Hands  # noqa: E402
 from realtime_env import BANDS, SEEK, SEEK_HOLD, WINDOW, RealtimeDuel, frame_state, moment, spectrum  # noqa: E402
 
+from seek import Memory  # noqa: E402
 from duel_scene import SIDES, DuelScene  # noqa: E402
 
 
@@ -47,9 +48,23 @@ class RealtimeTest(unittest.TestCase):
         sent = []
         hand = types.SimpleNamespace(zoom=lambda t: 0.0, set=lambda keys, dx, dy: sent.append(round(dx * COUNTS)))
         env = types.SimpleNamespace(hands=[hand])
-        for _ in range(SEEK_HOLD):
-            RealtimeDuel.act(env, [[0, 1, 0, 3, 0, SEEK.index(-90)]])
+        for k in range(SEEK_HOLD):
+            RealtimeDuel.act(env, [[0, 1, 0, 3, 0, SEEK.index(-90)]], k)
         self.assertAlmostEqual(sum(sent) * COUNT_DEGREES, -90, delta=1)
+
+    def test_search_stops_on_sight_and_after_one_lap(self):
+        mind, lap = Memory(), 0
+        while mind.allowed(False)[SEEK.index(90)]:
+            mind.note(False, 0.0, 0.0, 0.0, 90)
+            lap += 90
+            # 转过一次之后不许掉头。
+            self.assertFalse(mind.allowed(False)[SEEK.index(-15)])
+        self.assertEqual(lap, 360)
+        self.assertEqual(mind.allowed(False), [True] + [False] * 6)
+        for _ in range(60 * 3 + 1):  # 歇约 3 秒后可以再找
+            mind.note(False, 0.0, 0.0, 0.0, 0)
+        self.assertTrue(all(mind.allowed(False)))
+        self.assertEqual(mind.allowed(True), [True] + [False] * 6)
 
     def test_spectrum_tells_left_from_right(self):
         tone = np.sin(np.arange(WINDOW) * 0.3)

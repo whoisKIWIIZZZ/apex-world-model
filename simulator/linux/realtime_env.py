@@ -18,8 +18,9 @@ from sound import RATE, Recorder
 # 自己的位置由客户端预测，比服务端记录早约一个时钟。
 AHEAD = 0.05
 PERIOD = 1 / 60
-# 大转身的可选角度（度，右为正），一次决定后在 SEEK_HOLD 帧内转完；0 表示精细瞄准。
-SEEK, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 8
+# 大转身的可选角度（度，右为正），0 表示精细瞄准。
+# 前 SEEK_MOVE 帧转完，余下几帧停住，等画面稳定后再决定下一次。
+SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 8, 14
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
 EDGES = np.geomspace(60, RATE / 2, BANDS + 1)
@@ -131,14 +132,15 @@ class RealtimeDuel(LocalDuel):
         self.watcher.start()
         self.due = time.monotonic()
 
-    def act(self, actions):
+    def act(self, actions, k):
+        """k 为回合内的步数，决定大转身进行到哪里。"""
         for hand, action in zip(self.hands, actions):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
             aim = ("aim",) if action[4] else ()
             if seek := SEEK[action[5]]:
-                # 大转身：把整个角度平均分到 SEEK_HOLD 帧，期间不用精细转动。
+                # 大转身：把整个角度平均分到 SEEK_MOVE 帧，期间不用精细转动。
                 scale = 1 + (ZOOM_TURN - 1) * hand.zoom(time.monotonic())
-                dx = seek / SEEK_HOLD / (COUNT_DEGREES * scale * COUNTS)
+                dx = (k % SEEK_HOLD < SEEK_MOVE) * seek / SEEK_MOVE / (COUNT_DEGREES * scale * COUNTS)
             hand.set((*move, *aim, key), dx, dy)
 
     def finish(self):
