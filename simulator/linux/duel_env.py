@@ -37,6 +37,7 @@ COUNT_DEGREES = 0.0748
 ZOOM_TIME, ZOOM_TURN = 0.25, 0.0553 / 0.0748
 LIT = 0.35  # 开局后多久清除高亮；加上约 0.17 秒的消失时间，共约 0.5 秒
 CHECK_EVERY = 40
+MAX_LATENCY = 0.05  # 实测多为 8–26 ms，超过 50 ms 视为误测
 
 
 class Hands(threading.Thread):
@@ -175,7 +176,25 @@ class LocalDuel:
             hand.set()
         time.sleep(0.1)
 
-    def calibrate(self, seconds=4.0):
+    def calibrate(self, tries=3):
+        """测两个客户端的鼠标延迟。结果可疑就重测，仍不行则沿用上次的好值。"""
+        good = self.calibrated = getattr(self, "calibrated", {})
+        for _ in range(tries):
+            sure = True
+            for i, (hand, score) in enumerate(zip(self.hands, self.measure_latency())):
+                if score >= 0.5 and hand.latency <= MAX_LATENCY:
+                    good[i] = hand.latency, hand.delay
+                else:
+                    sure = False
+            if sure:
+                return
+        if len(good) < len(self.hands):
+            raise RuntimeError("无法标定鼠标延迟")
+        for i, hand in enumerate(self.hands):
+            hand.latency, hand.delay = good[i]
+        print("标定结果可疑，沿用上次的好值", flush=True)
+
+    def measure_latency(self, seconds=4.0):
         """随机左右转动，用画面位移测出每个客户端从发送鼠标到出图的延迟。"""
         import cv2
         import numpy as np
@@ -209,7 +228,7 @@ class LocalDuel:
             time.sleep(rng.uniform(0, 0.04))
         for t in threads:
             t.join()
-        window = cv2.createHanningWindow((320, 70), cv2.CV_32F)
+        window, quality = cv2.createHanningWindow((320, 70), cv2.CV_32F), []
         for i, (hand, shots) in enumerate(zip(self.hands, frames)):
             shift = [
                 cv2.phaseCorrelate(a[1], b[1], window)[0][0]
@@ -238,9 +257,9 @@ class LocalDuel:
                 f"到服务端 {wait} ms（误差 {spread:.1f}°）",
                 flush=True,
             )
-            if score < 0.5:
-                raise RuntimeError("无法标定鼠标延迟")
+            quality.append(score)
         self.release()
+        return quality
 
     def damage_test(self):
         self.release()
