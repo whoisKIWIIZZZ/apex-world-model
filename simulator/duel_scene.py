@@ -8,8 +8,11 @@ SIDES = ((-960.0, 1110.0, 180.0), (-1350.0, 1110.0, 0.0))
 FLOOR = -81.0
 # 近距离出生：箱子北侧平地（x −1450…−950，y 1210…1380），双方直接可见。
 OPEN_CENTER, OPEN_GAP = (-1200.0, 1285.0), (180.0, 340.0)
-WEAPON = "mp_weapon_lmg"
-HEALTH, SHIELD = 100, 50
+# R99、一倍镜、紫色弹夹（27 发）；紫甲 100 护盾。
+WEAPON = "mp_weapon_r97"
+MODS = '["optic_cq_hcog_classic","bullets_mag_l3"]'
+ARMOR = "armor_pickup_lv3"
+HEALTH, SHIELD = 100, 100
 RESERVE = 200
 # 红色透墙轮廓；黄色的 enemy_sonar 与靶场假人同色，不用。
 HIGHLIGHT = "survival_enemy_skydiving"
@@ -38,11 +41,12 @@ RESET = """
 p.SetVelocity(<0,0,0>);
 p.SetOrigin(<X,Y,FLOOR>);
 p.SnapEyeAngles(<0,YAW,0>);
+Inventory_SetPlayerEquipment(p,"ARMOR_ITEM","armor");
 p.SetHealth(HEALTH); p.SetShieldHealthMax(SHIELD); p.SetShieldHealth(SHIELD);
 entity w=p.GetNormalWeapon(WEAPON_INVENTORY_SLOT_PRIMARY_0);
 if (!IsValid(w) || w.GetWeaponClassName()!="WEAPON") {
     if (IsValid(w)) p.TakeWeaponByEntNow(w);
-    p.GiveWeapon("WEAPON",WEAPON_INVENTORY_SLOT_PRIMARY_0);
+    p.GiveWeapon("WEAPON",WEAPON_INVENTORY_SLOT_PRIMARY_0,MODS_LIST);
     w=p.GetNormalWeapon(WEAPON_INVENTORY_SLOT_PRIMARY_0);
 };
 w.SetWeaponPrimaryClipCount(w.GetWeaponPrimaryClipCountMax());
@@ -65,7 +69,7 @@ rows.append({name=p.GetPlayerName(),time=Time(),alive=IsAlive(p),pos=p.GetOrigin
     eye=p.EyePosition(),angles=p.EyeAngles(),hp=p.GetHealth(),shield=p.GetShieldHealth(),
     target=f.GetOrigin(),visible=t.fraction>0.99,
     clip=(IsValid(w) && w.GetWeaponClassName()=="WEAPON")?w.GetWeaponPrimaryClipCount():-1,
-    taken=m.taken,hits=m.hits,lost=m.lost});
+    zoom=p.GetZoomFrac(),taken=m.taken,hits=m.hits,lost=m.lost});
 """
 
 
@@ -174,6 +178,8 @@ class DuelScene:
                 .replace("RESERVE", str(RESERVE))
                 .replace("FLOOR", str(FLOOR))
                 .replace("YAW", f"{yaw + self.rng.uniform(-25, 25):.1f}")
+                .replace("ARMOR_ITEM", ARMOR)
+                .replace("MODS_LIST", MODS)
                 .replace("HEALTH)", f"{HEALTH})")
                 .replace("SHIELD)", f"{SHIELD})")
             )

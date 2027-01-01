@@ -24,6 +24,7 @@ from duel_task import ACTIONS, DEADLINE, finished  # noqa: E402
 KEYS = dict(
     forward="W", back="S", left="A", right="D", sprint="LSHIFT",
     jump="SPACE", crouch="LCTRL", attack="MOUSE1", reload="R",
+    aim="MOUSE2",
 )  # fmt: skip
 TICK = 0.05
 HORIZON = round(DEADLINE / TICK) + 20
@@ -32,6 +33,8 @@ SPREAD = 2  # 一步的转动分几次发送，须在下一个时钟前发完
 # 动作表按每计数 0.0374° 定义；本机实测 0.0748°，减半后角度一致。
 COUNTS = 0.5 * float(os.environ.get("R5C_TURN", 1))
 COUNT_DEGREES = 0.0748
+# 开镜（一倍镜）约 0.25 秒到位；到位后每计数 0.0553°。
+ZOOM_TIME, ZOOM_TURN = 0.25, 0.0553 / 0.0748
 LIT = 0.35  # 开局后多久清除高亮；加上约 0.17 秒的消失时间，共约 0.5 秒
 CHECK_EVERY = 40
 
@@ -50,6 +53,7 @@ class Hands(threading.Thread):
         self.latency = 0.02  # 发送鼠标 → 画面
         self.delay = 0.05  # 发送鼠标 → 服务端记录
         self.offset = [0.0, 0.0]  # 后坐力等造成的偏差，由服务端读数校正
+        self.aims = [(0.0, False)]  # 开镜键变化的时刻
         self.wake = threading.Event()
         self.start()
 
@@ -75,9 +79,24 @@ class Hands(threading.Thread):
         with self.lock:
             self.times, self.angles = [0.0], [tuple(angles[:2])]
             self.offset = [0.0, 0.0]
+            self.aims = [(0.0, self.aims[-1][1])]
+
+    def zoom(self, stamp):
+        """某一帧画面里的开镜程度 0–1，只由自己发出的按键推算。"""
+        t, z = stamp - self.latency, 0.0
+        aims = self.aims
+        for k, (at, down) in enumerate(aims):
+            if at >= t:
+                break
+            until = min(t, aims[k + 1][0]) if k + 1 < len(aims) else t
+            change = (until - at) / ZOOM_TIME
+            z = min(1.0, z + change) if down else max(0.0, z - change)
+        return z
 
     def turned(self, dx, dy):
         pitch, yaw = self.angles[-1]
+        scale = 1 + (ZOOM_TURN - 1) * self.zoom(time.monotonic() + self.latency)
+        dx, dy = dx * scale, dy * scale
         drift = self.offset[0]
         pitch = max(-89 - drift, min(89 - drift, pitch + dy * COUNT_DEGREES))
         self.angles.append((pitch, yaw - dx * COUNT_DEGREES))
@@ -115,8 +134,11 @@ class Hands(threading.Thread):
                 if not answer.get("ok"):
                     raise RuntimeError(answer.get("error"))
                 self.sent += 1
-                if dx or dy:
-                    with self.lock:
+                with self.lock:
+                    down = KEYS["aim"] in keys
+                    if down != self.aims[-1][1]:
+                        self.aims = [*self.aims, (time.monotonic(), down)]
+                    if dx or dy:
                         self.turned(dx, dy)
         except Exception as exc:
             self.error = repr(exc)

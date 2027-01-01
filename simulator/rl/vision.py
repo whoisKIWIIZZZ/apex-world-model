@@ -26,6 +26,8 @@ FOCAL = SCALE * float(
 # 每个鼠标计数对应的角度。步长短于 150 ms 时用 R5C_TURN 缩小，保持角速度不变。
 TURN = float(os.environ.get("R5C_TURN", 1))
 DEGREES = 0.0374 * TURN
+# 开镜后画面放大、每计数转角变小（一倍镜实测：视场角 2.093 → 1.578 弧度）。
+ZOOM_FOCAL, ZOOM_TURN = 142.97 / 83.27, 0.0553 / 0.0748
 # 每步修正多少瞄准误差。画面延迟超过一步时取小于 1，否则会来回过冲。
 GAIN = float(os.environ.get("R5C_GAIN", 1))
 
@@ -66,7 +68,11 @@ class Localization(nn.Module):
         )
 
     @torch.no_grad()
-    def guidance(self, grid):
+    def guidance(self, grid, zoom=None):
+        """zoom 为每幅画面的开镜程度，形状 (N, 1)；没有开镜动作时省略。"""
+        zoom = grid.new_zeros(len(grid), 1) if zoom is None else zoom
+        focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
+        turn = 1 + (ZOOM_TURN - 1) * zoom
         logits, status = self(grid)
         # 在预测峰值附近计算亚 patch 中心。低置信度区域对动作分布影响较小。
         peak = self.centers[logits.argmax(1)]
@@ -77,15 +83,16 @@ class Localization(nn.Module):
             max=1
         )
         x, y = xy.split(1, dim=1)
-        yaw = torch.rad2deg(torch.atan(x / FOCAL))
+        yaw = torch.rad2deg(torch.atan(x / focal))
         pitch = torch.rad2deg(
-            torch.atan(y / torch.sqrt(FOCAL**2 + x.square()))
+            torch.atan(y / torch.sqrt(focal**2 + x.square()))
         )
         ready = 1 - status.softmax(1)[:, :1]
 
         def prior(error, bins):
             # 一步转不到位时选最大的一档。
-            limit = bins.abs().max()
+            bins = bins * turn
+            limit = bins.abs().amax(1, keepdim=True)
             mean = (GAIN * error * confidence * ready).clamp(-limit, limit)
             width = 1.25 * TURN + 0.20 * mean.abs()
             return -((bins - mean) / width).square().clamp(max=7)
@@ -219,10 +226,10 @@ class MotionGrid(BaseFeaturesExtractor):
             nn.Tanh(),
         )
 
-    def forward(self, obs):
+    def forward(self, obs, zoom=None):
         # 复用上一帧特征，每个动作只运行一次冻结的视觉编码器。
         previous, current = self.project(obs).unbind(1)
         pair = torch.cat((current, current - previous), dim=-1)
         motion = self.spatial(pair.permute(0, 3, 1, 2))
-        guidance = self.localizer.guidance(obs[:, 1])
+        guidance = self.localizer.guidance(obs[:, 1], zoom)
         return torch.cat((motion, guidance), dim=1)

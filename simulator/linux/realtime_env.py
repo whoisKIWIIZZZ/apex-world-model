@@ -8,12 +8,30 @@ import os
 import threading
 import time
 
+import numpy as np
 from duel_env import ACTIONS, CHECK_EVERY, LIT, LocalDuel
 from duel_task import finished
+from sound import RATE, Recorder
 
 # 自己的位置由客户端预测，比服务端记录早约一个时钟。
 AHEAD = 0.05
 PERIOD = 1 / 60
+WINDOW = 800  # 每步取最近 33 ms 的声音
+BANDS = 24
+EDGES = np.geomspace(60, RATE / 2, BANDS + 1)
+_bins = np.fft.rfftfreq(WINDOW, 1 / RATE)
+# 低频段比一个频点还窄时取最近的频点。
+FILTERS = np.stack([
+    ((_bins >= a) & (_bins < b)) | (np.arange(len(_bins)) == np.argmin(abs(_bins - (a * b) ** 0.5)))
+    for a, b in zip(EDGES, EDGES[1:])
+]).astype(np.float32)  # fmt: skip
+
+
+def spectrum(samples):
+    """双声道 → 24 个频段的响度（左右平均）和左右差，约在 ±1 内。"""
+    power = np.abs(np.fft.rfft(samples * np.hanning(WINDOW)[:, None], axis=0)) ** 2
+    level = np.log10(FILTERS @ power + 1e-5)
+    return np.concatenate((level.mean(1) / 3, (level[:, 0] - level[:, 1]) / 2)).astype(np.float32)
 
 
 class Camera(threading.Thread):
@@ -39,10 +57,11 @@ class Camera(threading.Thread):
 class RealtimeDuel(LocalDuel):
     spread = 1  # 每帧都有新动作，转动不再拆分
 
-    def __init__(self, folder, token, size, near=True):
+    def __init__(self, folder, token, size, near=False):
         super().__init__(folder, token)
         self.size, self.near = size, near
         self.cameras = [Camera(c, size) for c in self.clients]
+        self.ears = [Recorder(folder, n) for n in (1, 2)]
         self.due = 0.0
         self.history, self.watcher, self.error = [], None, None
         self.over = threading.Event()
@@ -68,7 +87,7 @@ class RealtimeDuel(LocalDuel):
             self.over.set()
 
     def observe(self):
-        """等到下一个 1/60 秒；返回双方最新画面、画面时刻、该帧视角、是否为重复帧。"""
+        """等到下一个 1/60 秒；返回双方最新画面、画面时刻、该帧视角和开镜程度、刚听到的声音、是否为重复帧。"""
         now = time.monotonic()
         # 落后时从现在重新计时，不连续补步。
         self.due = max(self.due + PERIOD, now)
@@ -81,7 +100,9 @@ class RealtimeDuel(LocalDuel):
         repeated = [n == old for n, old in zip(numbers, self.frames)]
         self.frames = list(numbers)
         views = [h.view(t) for h, t in zip(self.hands, stamps)]
-        return images, stamps, views, repeated
+        zooms = [h.zoom(t) for h, t in zip(self.hands, stamps)]
+        sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
+        return images, stamps, views, zooms, sounds, repeated
 
     def reset(self):
         if self.round % CHECK_EVERY == 0:
@@ -109,7 +130,8 @@ class RealtimeDuel(LocalDuel):
     def act(self, actions):
         for hand, action in zip(self.hands, actions):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
-            hand.set((*move, key), dx, dy)
+            aim = ("aim",) if action[4] else ()
+            hand.set((*move, *aim, key), dx, dy)
 
     def finish(self):
         self.over.set()
@@ -141,7 +163,7 @@ def frame_state(history, t, i, view):
     return s
 
 
-def connect(size, near=True):
+def connect(size, near=False):
     return RealtimeDuel(
         os.environ["R5C_FRAMES"], os.environ["R5C_TOKEN"], size, near
     )
