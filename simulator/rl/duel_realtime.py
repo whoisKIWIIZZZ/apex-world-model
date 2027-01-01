@@ -172,6 +172,9 @@ class Trainer:
         self.replay = deque(maxlen=6)
         self.round = self.steps = self.evals = self.updates = 0
         self.scores = deque(maxlen=20)
+        # 出生点难度：0 空地相对，1 箱子两端。分出胜负就加一点，否则减一点，
+        # 稳定在约六成回合能分胜负的位置；评估始终用 1。
+        self.level = float(os.environ.get("R5C_LEVEL", 0.5))
 
     @torch.no_grad()
     def play(self, side=None, base=0):
@@ -180,7 +183,8 @@ class Trainer:
         side 不为 None 时只有该方用当前策略，另一方用初始策略。
         """
         env, bank = self.env, self.bank
-        env.reset()
+        hidden = 1.0 if side is not None else self.rng.uniform(max(0.0, self.level - 0.3), self.level)
+        env.reset(hidden)
         used, seen, k = 1, [False, False], 0
         held = np.zeros((2, 5), int)
         heard = np.zeros((2, HEARD, 2 * BANDS), np.float32)
@@ -254,9 +258,11 @@ class Trainer:
                     (x * math.cos(yaw) + y * math.sin(yaw)) / far, math.log2(far / 300),
                 ))  # fmt: skip
         self.round += 1
+        if side is None:
+            self.level = min(1.0, max(0.1, self.level + (0.02 if best is not None else -0.03)))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:], [50, 95])]
         metrics = dict(
-            round=self.round, frames=k, winner=best,
+            round=self.round, hidden=round(hidden, 2), level=round(self.level, 2), frames=k, winner=best,
             elapsed=round(final[0]["time"] - env.start, 2),
             hz=round(k / (final[0]["time"] - env.start), 1),
             damage=[round(final[1 - i]["taken"]) for i in range(2)],
@@ -344,7 +350,7 @@ class Trainer:
             self.optimizer.step()
             aux.append(loss.item())
         self.updates += 1
-        row = dict(step=self.steps, updates=self.updates, kl=round(float(np.mean(kls)), 4), aim_error_deg=aim, hear_side=side, auxiliary_loss=round(float(np.mean(aux)), 3))
+        row = dict(step=self.steps, level=round(self.level, 2), updates=self.updates, kl=round(float(np.mean(kls)), 4), aim_error_deg=aim, hear_side=side, auxiliary_loss=round(float(np.mean(aux)), 3))
         if not all(math.isfinite(v) for v in row.values() if v is not None):
             raise FloatingPointError(f"更新出现非有限值：{row}")
         torch.save(self.agent.state_dict(), RUN / "next.pt")
@@ -378,7 +384,7 @@ def main():
     encoder = Encoder()
     encoder.encode_pair([np.zeros((HEIGHT, WIDTH, 3), np.uint8)] * 2)
     RUN.mkdir(parents=True)
-    Trainer(connect((WIDTH, HEIGHT), near=os.environ.get("R5C_NEAR") == "1"), encoder).fit()
+    Trainer(connect((WIDTH, HEIGHT)), encoder).fit()
 
 
 if __name__ == "__main__":

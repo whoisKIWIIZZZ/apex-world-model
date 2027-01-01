@@ -57,9 +57,9 @@ class Camera(threading.Thread):
 class RealtimeDuel(LocalDuel):
     spread = 1  # 每帧都有新动作，转动不再拆分
 
-    def __init__(self, folder, token, size, near=False):
+    def __init__(self, folder, token, size):
         super().__init__(folder, token)
-        self.size, self.near = size, near
+        self.size = size
         self.cameras = [Camera(c, size) for c in self.clients]
         self.ears = [Recorder(folder, n) for n in (1, 2)]
         self.due = 0.0
@@ -104,13 +104,13 @@ class RealtimeDuel(LocalDuel):
         sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
         return images, stamps, views, zooms, sounds, repeated
 
-    def reset(self):
+    def reset(self, hidden=1.0):
         if self.round % CHECK_EVERY == 0:
             self.ensure_damage()
             self.calibrate()
         self.release()
         self.round += 1
-        self.scene.reset(self.round % 2, self.near)
+        self.scene.reset(self.round % 2, hidden)
         time.sleep(0.7)
         self.scene.highlight(True)
         time.sleep(0.35)
@@ -163,7 +163,7 @@ def frame_state(history, t, i, view):
     return s
 
 
-def connect(size, near=False):
+def connect(size):
     return RealtimeDuel(
-        os.environ["R5C_FRAMES"], os.environ["R5C_TOKEN"], size, near
+        os.environ["R5C_FRAMES"], os.environ["R5C_TOKEN"], size
     )

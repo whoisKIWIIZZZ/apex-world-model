@@ -8,7 +8,7 @@ import numpy as np  # noqa: E402
 from duel_env import Hands  # noqa: E402
 from realtime_env import BANDS, WINDOW, frame_state, moment, spectrum  # noqa: E402
 
-from duel_scene import DuelScene  # noqa: E402
+from duel_scene import SIDES, DuelScene  # noqa: E402
 
 
 class RealtimeTest(unittest.TestCase):
@@ -38,12 +38,17 @@ class RealtimeTest(unittest.TestCase):
         self.assertGreater(diff.max(), 0.5)
         self.assertTrue(np.isfinite(spectrum(np.zeros((WINDOW, 2)))).all())
 
-    def test_near_spawns_stay_on_open_ground(self):
+    def test_spawns_slide_from_open_ground_to_container(self):
         scene = DuelScene(None, ("a", "b"))
-        for _ in range(200):
-            (x0, y, a), (x1, _, b) = scene.spawns(True)
-            self.assertTrue(-1450 < x1 < x0 < -950 and 180 <= x0 - x1 <= 340)
-            self.assertEqual((a, b), (180.0, 0.0))
+        for k in range(600):
+            h = k / 599
+            (x0, y0, a), (x1, y1, b) = scene.spawns(h)
+            self.assertEqual((y0, a, b), (y1, 180.0, 0.0))
+            self.assertTrue(-1450 < x1 < x0 < -940)
+            if y0 < 1160 + 30:  # 与箱子同高度时不能贴进箱体（含出生抖动和身体半径）
+                self.assertTrue(x0 - 15 > -1040 + 16 and x1 + 15 < -1270 - 16)
+        for got, want in zip(scene.spawns(1.0), SIDES):
+            self.assertAlmostEqual(got[0], want[0])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import random
 SIDES = ((-960.0, 1110.0, 180.0), (-1350.0, 1110.0, 0.0))
 FLOOR = -81.0
 # 近距离出生：箱子北侧平地（x −1450…−950，y 1210…1380），双方直接可见。
-OPEN_CENTER, OPEN_GAP = (-1200.0, 1285.0), (180.0, 340.0)
+OPEN_CENTER, OPEN_GAP = (-1200.0, 1285.0), (240.0, 340.0)
 # R99、一倍镜、紫色弹夹（27 发）；紫甲 100 护盾。
 WEAPON = "mp_weapon_r97"
 MODS = '["optic_cq_hcog_classic","bullets_mag_l3"]'
@@ -157,24 +157,29 @@ class DuelScene:
             )
         )
 
-    def spawns(self, near):
-        """两个出生点 (x, y, 朝向)。near 为真时在空地上随机距离相对。"""
-        if not near:
-            return SIDES
+    def spawns(self, hidden):
+        """两个出生点 (x, y, 朝向)。hidden 从 0（空地相对）连续变到 1（箱子两端）。
+
+        约 0.63 以上被箱子挡住视线，越大需要绕得越远。
+        """
         x, y = OPEN_CENTER
         half = self.rng.uniform(*OPEN_GAP) / 2
         x += self.rng.uniform(-50, 50)
-        return ((x + half, y, 180.0), (x - half, y, 0.0))
+        aside = min(1.0, 2 * hidden)  # 先向两侧让开箱体，再向箱子后面移
+        return tuple(
+            (a + aside * (bx - a), y + hidden * (by - y), yaw)
+            for a, (bx, by, yaw) in zip((x + half, x - half), SIDES)
+        )
 
-    def reset(self, swap, near=False):
+    def reset(self, swap, hidden=1.0):
         bodies = []
-        sides = self.spawns(near)
+        sides = self.spawns(hidden)
         for i in range(2):
             x, y, yaw = sides[i ^ swap]
             bodies.append(
                 HOOK
                 + RESET.replace("X,Y", f"{x + self.rng.uniform(-15, 15):.1f},"
-                                f"{y + self.rng.uniform(-30, 30):.1f}")
+                                f"{y + self.rng.uniform(-30, 30) * hidden:.1f}")
                 .replace("RESERVE", str(RESERVE))
                 .replace("FLOOR", str(FLOOR))
                 .replace("YAW", f"{yaw + self.rng.uniform(-25, 25):.1f}")
