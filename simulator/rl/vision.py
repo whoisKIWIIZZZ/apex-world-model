@@ -27,7 +27,9 @@ FOCAL = SCALE * float(
 TURN = float(os.environ.get("R5C_TURN", 1))
 DEGREES = 0.0374 * TURN
 # 开镜后画面放大、每计数转角变小（一倍镜实测：视场角 2.093 → 1.578 弧度）。
-ZOOM_FOCAL, ZOOM_TURN = 142.97 / 83.27, 0.0553 / 0.0748
+# 真人录像的开镜倍率不同，用 R5C_ZOOM_FOCAL 覆盖。
+ZOOM_FOCAL = float(os.environ.get("R5C_ZOOM_FOCAL", 142.97 / 83.27))
+ZOOM_TURN = 0.0553 / 0.0748
 # 每步修正多少瞄准误差。画面延迟超过一步时取小于 1，否则会来回过冲。
 GAIN = float(os.environ.get("R5C_GAIN", 1))
 

@@ -315,6 +315,7 @@ class Trainer:
         self.scores = deque(maxlen=20)
         # 出生点难度：0 空地相对，1 箱子两端；评估始终用 1。
         # 按伤害较高一方打掉的血量比例升降：差一点击杀也算好，只打中一两枪才降。
+        self.versus = 1.0  # 对打评估的隔箱程度
         self.level = float(os.environ.get("R5C_LEVEL", 0.5))
         # 先单练转身：空地出生，偏离对手的角度从约 60° 练到 120–180°。
         # 最难一档最近 40 回合（80 人次）有九成在 1 秒内面对对手，才进入蓝箱。
@@ -350,7 +351,7 @@ class Trainer:
         elif lesson and not lesson.box:
             hidden, spread = 0.0, lesson.spread
         else:
-            hidden = 1.0 if side is not None else self.rng.uniform(max(0.0, self.level - 0.3), self.level)
+            hidden = self.versus if side is not None else self.rng.uniform(max(0.0, self.level - 0.3), self.level)
             spread = (0.0, 60.0)
         if loot:
             env.reset(loot=self.stash)
