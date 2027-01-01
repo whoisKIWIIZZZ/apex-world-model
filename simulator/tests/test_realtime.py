@@ -13,6 +13,7 @@ from duel_task import bearing  # noqa: E402
 from realtime_env import BANDS, SEEK, SEEK_HOLD, WINDOW, RealtimeDuel, frame_state, moment, spectrum  # noqa: E402
 
 from seek import Memory  # noqa: E402
+from sound import Recorder  # noqa: E402
 from duel_scene import CRATES, HALL, SIDES, SITES, DuelScene  # noqa: E402
 
 
@@ -87,6 +88,18 @@ class RealtimeTest(unittest.TestCase):
         owed, shaky = [0.0, 0.0], [640 * (-1) ** k for k in range(60)]
         calm = [RealtimeDuel.ease(owed, 0, x) for x in shaky]
         self.assertLess(np.abs(calm[5:]).mean(), 0.25 * 640)
+
+    def test_short_sound_gap_is_silence_and_long_gap_is_an_error(self):
+        ear = Recorder.__new__(Recorder)
+        ear.lock, ear.ring, ear.total = threading.Lock(), np.zeros((100, 2), np.float32), 0
+        ear.keep(np.full((20, 2), 16384, "<i2").tobytes())
+        self.assertTrue((ear.last(10) == 0.5).all())
+        ear.stamp -= 1
+        self.assertEqual(ear.last(10).shape, (10, 2))
+        self.assertFalse(ear.last(10).any())
+        ear.stamp -= 20
+        with self.assertRaises(RuntimeError):
+            ear.last(10)
 
     def test_keys_depend_on_being_armed(self):
         sent = []
