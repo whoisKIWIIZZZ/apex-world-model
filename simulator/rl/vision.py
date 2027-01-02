@@ -112,7 +112,9 @@ class Localization(nn.Module):
 
     def steer(self, yaw, pitch, weight, zoom, pending=None):
         """把方向误差换成水平、垂直两个动作头的偏好。"""
-        turn = 1 + (ZOOM_TURN - 1) * zoom
+        # 与 duel_env.turn_scale 相同；zoom 大于 1 是高倍镜
+        turn = torch.where(zoom <= 1, 1 + (ZOOM_TURN - 1) * zoom, ZOOM_TURN * ZOOM_FOCAL / (1 + (ZOOM_FOCAL - 1) * zoom))
+        fine = (turn / ZOOM_TURN).clamp(max=1)
         if pending is not None:
             yaw, pitch = yaw - pending[:, :1], pitch - pending[:, 1:]
 
@@ -121,7 +123,7 @@ class Localization(nn.Module):
             bins = bins * turn
             limit = bins.abs().amax(1, keepdim=True)
             mean = (GAIN * error * weight).clamp(-limit, limit)
-            width = 1.25 * TURN + 0.20 * mean.abs()
+            width = 1.25 * TURN * fine + 0.20 * mean.abs()
             return -((bins - mean) / width).square().clamp(max=7)
 
         return torch.cat(

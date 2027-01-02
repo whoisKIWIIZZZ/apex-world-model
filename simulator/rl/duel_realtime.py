@@ -219,7 +219,7 @@ class Agent(nn.Module):
         ready = (eyes[:, -3:-2] - eyes[:, -4:-3]).clamp(-3, 3)
         ears = self.ears(sound)
         where = self.ears.where(ears).detach()
-        x = torch.cat((eyes, ready, zoom, ears, where, want), 1)
+        x = torch.cat((eyes, ready, zoom.clamp(max=1), ears, where, want), 1)
         seek = self.seek(torch.cat((ears, where, memory, sight, phase), 1))
         return torch.cat((self.actor(x), seek), 1), self.critic(x), sight, yaw, stage[:, None].to(sight.dtype)
 

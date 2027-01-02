@@ -4,6 +4,7 @@
 """
 
 import itertools
+import json
 import math
 import os
 import random
@@ -21,6 +22,7 @@ from realtime_env import HZ, Camera  # noqa: E402
 from sound import Recorder  # noqa: E402
 from squad_env import SquadDuel  # noqa: E402
 from squad_task import settled  # noqa: E402
+from stages import KINDS, scope  # noqa: E402
 
 COUNT = 6
 TEAMS = (3, 2)
@@ -45,8 +47,14 @@ class Arena:
     def __init__(self, folder):
         self.rcon, self.ids, self.rng = Rcon(str(Path(folder) / "rcon.sock")), itertools.count(1), random.Random(11)
         self.lanes = [0] * COUNT
+        self.load()
         self.wait()
         self.rcon.script("RL_Train(true)")
+
+    def load(self):
+        data = json.loads((HERE / "sightlines.json").read_text())  # 前 8 个是 PADS，其余为实测站得住的点
+        self.spots, self.sees = data["spots"], {tuple(p) for p in data["see"]}
+        self.pairs = [(math.dist(self.spots[a], self.spots[b]), a, b) for a, b in self.sees]
 
     def wait(self, seconds=150):
         """等开场倒计时结束（比赛阶段 4）。倒计时里购买菜单本来就开着，操作也被锁住。"""
@@ -119,6 +127,49 @@ class Arena:
         for i in who:
             self.rcon.script(f"RL_Out({i + 1},{x},{y + 60 * i - 150},{z + 1})")
 
+    def lanes_at(self, wants):
+        """为三块场地各找一对互相看得见、相距约为 wants 的站位，三块之间互相看不见。返回 [(甲, 乙), …]，各为 (x, y, 地面高度)。"""
+        rng, spots, sees = self.rng, self.spots, self.sees
+        for shrink in range(40):
+            options = []
+            for want in wants:
+                want *= 0.93 ** (shrink // 2)  # 找不到就稍微近一点
+                near = [(p, p) for p in range(len(PADS)) if want <= 2 * PADS[p][3] - 40]
+                options.append([(d, a, b) for d, a, b in self.pairs if 0.88 * want <= d <= 1.08 * want] if want > 420 else [(want, a, b) for a, b in near])
+            if not all(options):
+                continue
+            for _ in range(150):
+                picks = [rng.choice(o) for o in options]
+                if all(a != b and (min(a, b), max(a, b)) not in sees for i, j in ((0, 1), (0, 2), (1, 2)) for a in picks[i][1:] for b in picks[j][1:]):
+                    break
+            else:
+                continue
+            out = []
+            for d, a, b in picks:
+                if a == b:  # 同一块平地上相对而立
+                    (x, y, z, half), way = PADS[a], rng.uniform(0, 2 * math.pi)
+                    c, s = math.cos(way), math.sin(way)
+                    reach = min(d / 2, half / max(abs(c), abs(s)) - 20)
+                    out.append(((x - reach * c, y - reach * s, z), (x + reach * c, y + reach * s, z)))
+                else:
+                    out.append(tuple(map(tuple, (spots[a], spots[b]) if rng.random() < 0.5 else (spots[b], spots[a]))))
+            return out
+        raise RuntimeError(f"找不到互不可见的三块场地：{wants}")
+
+    def deal_far(self, stage, reach):
+        """每块场地随机一类枪和距离，双方各随机拿一把。返回 (每人的枪, [(种类, 实际距离, 是否在最远一段), …])。"""
+        draws = [reach.draw(self.rng) for _ in range(3)]
+        guns, facts = [GUN] * COUNT, []
+        for k, ((kind, _, edge), ends) in enumerate(zip(draws, self.lanes_at([d[1] for d in draws]))):
+            facts.append((kind, round(math.dist(*ends)), edge))
+            for team in (0, 1):
+                (x, y, z), (tx, ty, _) = ends[team], ends[1 - team]
+                i = k + 3 * team
+                guns[i] = "mp_weapon_" + self.rng.choice(KINDS[kind][3])
+                turn = self.rng.choice((-1, 1)) * self.rng.uniform(*stage.spread)
+                self.put(i, k + 1, x, y, z + 1, math.degrees(math.atan2(ty - y, tx - x)) + turn, guns[i])
+        return guns, facts
+
     def deal(self, stage, guns):
         """按阶段摆人。返回两队距离。"""
         rng = self.rng
@@ -189,16 +240,23 @@ class StageEnv(SquadDuel):
             self.error = exc
             self.over.set()
 
-    def reset(self, stage, guns, stock=None):
-        """stock 为每人带的 (大电, 大药)。"""
+    def reset(self, stage, guns, stock=None, reach=None):
+        """stock 为每人带的 (大电, 大药)；reach 见 stages.Reach，给出时枪和距离由它决定。"""
         if self.round % CHECK_EVERY == 0:
             self.calibrate()
         self.release()
         self.taps = ()
         self.owed = [[0.0, 0.0] for _ in self.hands]
         self.round += 1
-        self.stage, self.guns = stage, guns
-        gap = self.scene.deal(stage, guns)
+        self.stage, self.facts = stage, None
+        if reach:
+            guns, self.facts = self.scene.deal_far(stage, reach)
+            gap = sum(f[1] for f in self.facts) / 3
+        else:
+            gap = self.scene.deal(stage, guns)
+        self.guns = guns
+        for hand, gun in zip(self.hands, guns):
+            hand.power, hand.rise, hand.steady = scope(gun)
         for i, have in enumerate(stock or [(0, 0)] * COUNT):
             self.scene.stock(i, *have)
         time.sleep(0.8)

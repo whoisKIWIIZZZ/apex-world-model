@@ -35,6 +35,16 @@ COUNTS = 0.5 * float(os.environ.get("R5C_TURN", 1))
 COUNT_DEGREES = 0.0748
 # 开镜（一倍镜）约 0.25 秒到位；到位后每计数 0.0553°。
 ZOOM_TIME, ZOOM_TURN = 0.25, 0.0553 / 0.0748
+ZOOM_FOCAL = float(os.environ.get("R5C_ZOOM_FOCAL", 142.97 / 83.27))  # 一倍镜把画面放大多少，与 rl/vision.py 相同
+
+
+def turn_scale(zoom):
+    """开镜后每计数转角是腰射的多少。zoom 为 1 是一倍镜；高倍镜大于 1，此时转角与放大倍数成反比（实测两档都符合）。"""
+    if zoom <= 1:
+        return 1 + (ZOOM_TURN - 1) * zoom
+    return ZOOM_TURN * ZOOM_FOCAL / (1 + (ZOOM_FOCAL - 1) * zoom)
+
+
 LIT = 0.35  # 开局后多久清除高亮；加上约 0.17 秒的消失时间，共约 0.5 秒
 CHECK_EVERY = 40
 MAX_LATENCY = float(os.environ.get("R5C_MAX_LATENCY", 0.05))  # 实测多为 8–26 ms，更大多半是误测；显卡占满时真会到 60 ms
@@ -42,6 +52,8 @@ MAX_LATENCY = float(os.environ.get("R5C_MAX_LATENCY", 0.05))  # 实测多为 8�
 
 class Hands(threading.Thread):
     """一个客户端的键鼠线程：持续发送当前按键，并逐帧送出剩余转动。"""
+
+    power, rise, steady = 1.0, ZOOM_TIME, False  # 镜的倍率（以一倍镜为 1）、到位用时、开镜时禁止冲刺
 
     def __init__(self, client, spread=SPREAD):
         super().__init__(daemon=True)
@@ -61,6 +73,8 @@ class Hands(threading.Thread):
     def set(self, keys=(), dx=0, dy=0):
         if self.error:
             raise RuntimeError(f"输入中断：{self.error}")
+        if self.steady and "aim" in keys:
+            keys = [k for k in keys if k != "sprint"]
         dx, dy = round(dx * COUNTS), round(dy * COUNTS)
         parts = []
         for left in range(self.spread, 0, -1):
@@ -83,20 +97,20 @@ class Hands(threading.Thread):
             self.aims = [(0.0, self.aims[-1][1])]
 
     def zoom(self, stamp):
-        """某一帧画面里的开镜程度 0–1，只由自己发出的按键推算。"""
+        """某一帧画面里的开镜程度，只由自己发出的按键推算；一倍镜到位为 1，高倍镜到位为 power。"""
         t, z = stamp - self.latency, 0.0
         aims = self.aims
         for k, (at, down) in enumerate(aims):
             if at >= t:
                 break
             until = min(t, aims[k + 1][0]) if k + 1 < len(aims) else t
-            change = (until - at) / ZOOM_TIME
+            change = (until - at) / self.rise
             z = min(1.0, z + change) if down else max(0.0, z - change)
-        return z
+        return z * self.power
 
     def turned(self, dx, dy):
         pitch, yaw = self.angles[-1]
-        scale = 1 + (ZOOM_TURN - 1) * self.zoom(time.monotonic() + self.latency)
+        scale = turn_scale(self.zoom(time.monotonic() + self.latency))
         dx, dy = dx * scale, dy * scale
         drift = self.offset[0]
         pitch = max(-89 - drift, min(89 - drift, pitch + dy * COUNT_DEGREES))
@@ -115,7 +129,7 @@ class Hands(threading.Thread):
             pitch, yaw = self.before(stamp - self.latency)
             last_pitch, last_yaw = self.angles[-1]
             dx, dy = [sum(v) for v in zip(*self.moves)] or [0, 0]
-        k = COUNT_DEGREES * (1 + (ZOOM_TURN - 1) * self.zoom(stamp))
+        k = COUNT_DEGREES * turn_scale(self.zoom(stamp))
         return yaw - last_yaw + dx * k, last_pitch - pitch + dy * k
 
     def before(self, moment):

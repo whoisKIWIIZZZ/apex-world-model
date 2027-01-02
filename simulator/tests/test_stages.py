@@ -106,6 +106,52 @@ class Healing(unittest.TestCase):
         self.assertEqual(medic.table()["没盾没人"], "打药")
 
 
+class Ranges(unittest.TestCase):
+    def test_every_gun_has_a_kind(self):
+        from shop import NAMES
+        from stages import KIND
+
+        self.assertEqual(set(NAMES), set(KIND))
+
+    def test_moves_out_and_back(self):
+        from stages import Reach
+
+        reach = Reach()
+        self.assertEqual(reach.top("狙击枪"), 250)
+        for _ in range(6 * 8):
+            reach.record("狙击枪", 1)
+        self.assertAlmostEqual(reach.top("狙击枪"), 3000)
+        for _ in range(8):
+            reach.record("狙击枪", 0)
+        self.assertLess(reach.top("狙击枪"), 2100)
+        self.assertEqual(reach.top("霰弹枪"), 250)
+
+    def test_lanes_cannot_see_each_other(self):
+        import random
+
+        sys.path.insert(0, str(ROOT / "r5r"))
+        from stage_env import Arena
+
+        arena = Arena.__new__(Arena)
+        arena.rng = random.Random(3)
+        arena.load()
+        where = {tuple(p): k for k, p in reversed(list(enumerate(arena.spots)))}
+        for wants in ([200, 300, 250], [450, 900, 1900], [2000, 2000, 400], [2900, 1000, 1000], [2900, 2900, 2900]):
+            lanes = arena.lanes_at(wants)
+            far = [[where[p] for p in ends] for ends in lanes if all(p in where for p in ends)]
+            for a in far:
+                for b in far:
+                    if a is not b:
+                        self.assertFalse({(min(i, j), max(i, j)) for i in a for j in b} & arena.sees)
+
+    def test_zoom_turn_is_continuous(self):
+        sys.path.insert(0, str(ROOT / "linux"))
+        from duel_env import turn_scale
+
+        self.assertAlmostEqual(turn_scale(1), turn_scale(1 + 1e-9), 5)
+        self.assertEqual(turn_scale(0), 1)
+
+
 class Shopping(unittest.TestCase):
     def test_orders_by_name(self):
         from orders import GOODS, named

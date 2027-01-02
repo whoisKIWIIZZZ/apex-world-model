@@ -1,4 +1,4 @@
-"""分阶段训练：买枪 → 站着瞄准 → 走动对枪 → 转身找人 → 受伤打药 → 买枪对枪 → 3v3 空地 → 3v3 整图。
+"""分阶段训练：买枪 → 站着瞄准 → 走动对枪 → 换枪换距离 → 转身找人 → 受伤打药 → 买枪对枪 → 3v3 空地 → 3v3 整图。
 
 网络和 PPO 沿用小队训练器；1v1 阶段三块场地同时打，六个客户端全部产出数据。阶段定义见 stages.py，买枪见 shop.py，
 打药见 medic.py。R5C_ORDERS 设为 orders.py 训练出的存档后，帧目录里的 orders.json 可以用文字指定某人下一回合起买什么。
@@ -20,7 +20,7 @@ from shop import GEAR, GUNS, NAMES, RICH, Shopper, worth
 from squad_env import IDLE
 from squad_task import LIFE, STEADY, facing, settled, side, turned
 from squad_train import BATCH, COUNT, SquadTrainer
-from stages import STAGES, Ladder
+from stages import STAGES, Ladder, Reach
 from vision import HEIGHT, WIDTH
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "r5r"))
@@ -29,12 +29,13 @@ from stage_env import GUN, connect  # noqa: E402
 KEYS = dict(battery="8", kit="6", holster="1")  # 与 duel_env.KEYS 相同
 QUICK = 1.5  # 转身阶段：这么多秒内稳定面对对手算达标
 SELF, SCRIPT = 0.85, 0.15
-OWN = 0.3  # 买枪对枪之后的各阶段，仍有这么多回合直接发 R99，避免瞄准练习被枪打乱
+OWN = 0.3  # 买枪对枪之后的各阶段，仍有这么多回合直接随机发枪
 
 
 class StageTrainer(SquadTrainer):
     def __init__(self, env, encoder):
         super().__init__(env, encoder)
+        self.reach = Reach()
         self.ladder = Ladder(int(os.environ.get("R5C_STAGE", 1)) - 1)
         self.shopper = Shopper()
         self.medic, self.patients, self.scripted = Medic(), [], []
@@ -164,16 +165,20 @@ class StageTrainer(SquadTrainer):
         mine = self.round % 2
         self.scripted = [i for i in range(COUNT) if kind == "script" and side(i, COUNT) != mine]
         self.still, self.bought, guns, stock = stage.still, None, [GUN] * COUNT, None
+        if stage.guns:
+            guns = [str(g) for g in self.rng.choice(NAMES, COUNT)]
         if stage.heal:
             stock = [tuple(int(x) for x in self.rng.integers(0, 3, 2)) for _ in range(COUNT)]
         own = stage.shop and kind != "first" and self.rng.random() > OWN
         if own or kind != "first" and self.told():
             self.bought = self.purchase(stage.heal, own)
-            guns = self.bought["guns"]
+            guns = [have if own or i in self.bought["told"] else old for i, (have, old) in enumerate(zip(self.bought["guns"], guns))]
             stock = [have if own or i in self.bought["told"] else old for i, (have, old) in enumerate(zip(self.bought["stock"], stock or [(0, 0)] * COUNT))]
         self.guns, self.every = guns, round(TICK * HZ)
         self.patients = [Patient(self.medic) for _ in range(COUNT)] if stock and any(map(any, stock)) else []
-        return self.env.reset(stage, guns, stock)
+        gap = self.env.reset(stage, guns, stock, self.reach if stage.far and not (self.bought and self.bought["told"]) else None)
+        self.guns = self.env.guns
+        return gap
 
     def extra(self, old, new):
         """整图阶段：还没看见人时，朝最近的对手每走近 500 单位 +1。"""
@@ -201,8 +206,13 @@ class StageTrainer(SquadTrainer):
             self.study(self.bought, [min(1.0, max(0.0, 0.5 + (r["dealt"] - r["taken"]) / (2 * LIFE))) for r in final])
         for i, p in enumerate(self.patients):
             p.close(2.0 * settled(final, i))
-        metrics.update(healed=sum(p.used for p in self.patients), dropped=sum(p.dropped for p in self.patients), stage=self.index + 1, name=self.stage.name, decided=decided, first_faced=faced, guns=[g[10:] for g in self.guns] if self.bought else None, told=sorted(i + 1 for i in self.bought["told"]) if self.bought else [])
-        grades = [float(t is not None and t <= QUICK) for t in faced] if self.stage.grade == "faced" else decided
+        if facts := self.env.facts:
+            for lane, (who, far, edge) in enumerate(facts):
+                if edge and kind == "self":
+                    self.reach.record(who, abs(settled(final, lane)))
+            metrics.update(lanes=[f"{who} {far}" for who, far, _ in facts], reach={k: round(self.reach.top(k)) for k in self.reach.level})
+        metrics.update(healed=sum(p.used for p in self.patients), dropped=sum(p.dropped for p in self.patients), stage=self.index + 1, name=self.stage.name, decided=decided, first_faced=faced, guns=[g[10:] for g in self.guns], told=sorted(i + 1 for i in self.bought["told"]) if self.bought else [])
+        grades = [float(t is not None and t <= QUICK) for t in faced] if self.stage.grade == "faced" else [self.reach.mean()] * 3 if self.stage.grade == "reach" else decided
         if kind == "self" and self.ladder.record(self.index, grades):
             torch.save(self.agent.state_dict(), RUN / f"stage{self.index + 1}.pt")
             print(f"第 {self.index + 1} 阶段“{self.stage.name}”通过，进入“{STAGES[self.ladder.at].name}”", flush=True)
@@ -238,7 +248,7 @@ class StageTrainer(SquadTrainer):
             began = time.monotonic()
             row = self.update(tracks)
             row.update(stage=f"第{self.ladder.at + 1}阶段 {STAGES[self.ladder.at].name} {self.ladder.mean():.2f}/{STAGES[self.ladder.at].goal}", update_s=round(time.monotonic() - began, 1))
-            if self.ladder.at >= 5:
+            if STAGES[self.ladder.at].heal:
                 self.medic.learn(200)
                 row.update(shop=self.shopper.table(heal=True), medic=self.medic.table())
                 torch.save(self.medic.net.state_dict(), RUN / "medic.pt")

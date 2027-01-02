@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from duel_env import (
-    ACTIONS, CHECK_EVERY, COUNT_DEGREES, COUNTS, LIT, ZOOM_TURN, LocalDuel,
+    ACTIONS, CHECK_EVERY, COUNT_DEGREES, COUNTS, LIT, LocalDuel, turn_scale,
 )  # fmt: skip
 from duel_task import DEADLINE, LOOT_DEADLINE, finished
 from sound import RATE, Recorder
@@ -125,7 +125,7 @@ class RealtimeDuel(LocalDuel):
         for h, t, owed in zip(self.hands, stamps, self.owed):
             # 平滑后还没发出的部分也算“画面尚未反映的转动”，否则会重复修正、来回过冲。
             zoom = h.zoom(t)
-            k = COUNTS * COUNT_DEGREES * (1 + (ZOOM_TURN - 1) * zoom)
+            k = COUNTS * COUNT_DEGREES * turn_scale(zoom)
             right, down = h.pending(t)
             aims.append((zoom, right + owed[0] * k, down + owed[1] * k))
         sounds = [spectrum(r.last(WINDOW)) for r in self.ears]
@@ -173,7 +173,7 @@ class RealtimeDuel(LocalDuel):
                 key = None  # 按下的瞬间才生效（掏枪时按的换弹会被忽略），所以反复点按
             if seek := SEEK[action[5]]:
                 # 大转身：把整个角度平均分到 SEEK_MOVE 帧，期间不用精细转动。
-                scale = 1 + (ZOOM_TURN - 1) * hand.zoom(time.monotonic())
+                scale = turn_scale(hand.zoom(time.monotonic()))
                 dx = (k % SEEK_HOLD < SEEK_MOVE) * seek / SEEK_MOVE / (COUNT_DEGREES * scale * COUNTS)
                 owed[0] = 0.0
             else:
