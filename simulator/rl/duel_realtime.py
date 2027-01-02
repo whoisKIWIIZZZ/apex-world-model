@@ -291,8 +291,10 @@ class Agent(nn.Module):
             self.prime()
         print("restored", path, "新增", sorted(own.keys() - saved.keys()), flush=True)
 
-    def forward(self, pairs, sound, aim, memory, allowed):
-        logits, value, *_ = self.evaluate(pairs, sound, aim, memory)
+    def forward(self, pairs, sound, aim, memory, allowed, board=None):
+        logits, value, sight, *_ = self.evaluate(pairs, sound, aim, memory)
+        if board is not None:  # 队友的便签
+            logits = logits + self.talk.read(*board, sight.detach())
         acted, seek = logits.split([sum(ACTED), len(SEEK)], 1)
         logits = torch.cat((acted, seek.masked_fill(~allowed, -1e9)), 1)
         return [Categorical(logits=l) for l in logits.split(HEADS, 1)], value[:, 0]
@@ -645,6 +647,10 @@ class Trainer:
         mate = (nn.functional.softplus(guess[:, 3:]) * shown[:, 3:] * apart).sum() / (shown[:, 3:] * apart).sum().clamp(min=1)
         return foe + mate
 
+    def notes(self, now):
+        """随画面存进回放的队友便签；双人局没有。"""
+        return ()
+
     def assess(self, old, now):
         """一批画面的动作分布和价值；多人版用全局状态另算价值。"""
         return self.agent(torch.stack((self.bank[old], self.bank[now]), 1), self.sounds[now], self.zooms[now], self.memories[now], self.allowed[now])
@@ -706,10 +712,10 @@ class Trainer:
                 break
         # 定位头：相邻帧几乎相同，每 8 帧留一帧进回放。
         keep = torch.randperm(len(now), device="cuda")[: min(len(now) // 8, REPLAY)]
-        self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep], hurt[keep]))
+        self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep], hurt[keep], *self.notes(now[keep])))
         head, items, aux = self.agent.eyes.localizer, self.agent.items, []
         for j in range(self.drills):
-            frames, truth, sound, toward, aims, memory, turn, ware, harm = self.replay[-1 - j % len(self.replay)]
+            frames, truth, sound, toward, aims, memory, turn, ware, harm, *notes = self.replay[-1 - j % len(self.replay)]
             ids = torch.randint(len(frames), (128,), device="cuda")
             loss = head.loss(frames[ids].float(), truth[ids])
             ears = self.agent.ears
@@ -723,6 +729,8 @@ class Trainer:
                 spotted = torch.where((stage < 2)[:, None], found, sight).sigmoid()
                 told = self.agent.hits.told(frames[ids].float())
             seek = self.agent.seek(torch.cat((heard, where.detach(), memory[ids], spotted, nn.functional.one_hot(stage, 3).float(), told), 1))
+            if notes:
+                seek = seek + self.agent.talk.read(*(x[ids] for x in notes), spotted)[:, -len(SEEK) :]
             loss = loss + self.agent.hits.loss(frames[ids].float(), harm[ids], toward[ids])
             loss = loss + items.loss(frames[ids].float(), ware[ids])
             loss = loss + nn.functional.mse_loss(where, toward[ids])
@@ -735,7 +743,7 @@ class Trainer:
             loss = loss + nn.functional.cross_entropy(seek, turn[ids])
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_([*head.parameters(), *items.parameters(), *ears.parameters(), *self.agent.sight.parameters(), *self.agent.seek.parameters(), *self.agent.hits.parameters()], 2.0)
+            nn.utils.clip_grad_norm_([*head.parameters(), *items.parameters(), *ears.parameters(), *self.agent.sight.parameters(), *self.agent.seek.parameters(), *self.agent.hits.parameters(), *(self.agent.talk.parameters() if notes else ())], 2.0)
             self.optimizer.step()
             aux.append(loss.item())
         self.updates += 1

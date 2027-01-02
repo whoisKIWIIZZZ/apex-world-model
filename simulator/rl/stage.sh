@@ -11,6 +11,7 @@ export R5C_AGILE="${R5C_AGILE:-1}" R5C_DANCE="${R5C_DANCE:-0.3}" R5C_RUN_GUN="${
 export R5C_MISS="${R5C_MISS:-1}"
 # 提前量（秒），约等于画面到转动的延迟；R5C_LEAD_AB=1 时每两回合交替开关，用来对比
 export R5C_SPIN="${R5C_SPIN:-2}"
+export R5C_TALK="${R5C_TALK:-1}"
 export R5C_LEAD="${R5C_LEAD:-0.06}"
 # 可选：R5C_SHOP、R5C_MEDIC 为商店和打药的存档；R5C_ORDERS、R5C_TEXT 为文字指令的存档和文本模型目录。
 set -eu

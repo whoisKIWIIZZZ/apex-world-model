@@ -16,6 +16,7 @@ TICK = 0.5
 BATTERY_TIME, KIT_TIME = 5.3, 8.2
 SIZE = 9
 GAMMA = 0.97
+AILING = 0.1  # 每 0.5 秒、每缺 50 点血或盾的代价；没有它，“等一会再打”几乎不吃亏，学出来很犹豫
 
 
 def remedy(r):
@@ -56,6 +57,7 @@ class Patient:
             self.unhurt = 0.0 if r["taken"] > was["taken"] else self.unhurt + TICK
             healed = (r["health"] + r["shield"] + r["taken"]) - (was["health"] + was["shield"] + was["taken"])
             gain = (max(0, healed) + r["dealt"] - was["dealt"] - r["taken"] + was["taken"]) / 50
+            gain -= AILING * (150 - r["health"] - r["shield"]) / 50
         key = None
         if self.kind:
             done = r["batteries" if self.kind == "battery" else "kits"] < self.count
@@ -117,7 +119,7 @@ class Medic:
         self.count += 1
 
     def learn(self, steps=40):
-        if len(self.memory) < 200:
+        if len(self.memory) < 64:
             return None
         for _ in range(steps):
             rows = [self.memory[k] for k in self.rng.integers(len(self.memory), size=256)]
@@ -134,10 +136,36 @@ class Medic:
                     p.lerp_(q, 0.02)
         return loss.item()
 
+    def rehearse(self, rounds=2400, study=True):
+        """进游戏前先在小模拟里练：药效和耗时用实测值。看得见敌人时每 0.5 秒挨 12 点，不打药能还手同样多。
+
+        study 为假时只攒经历不学：载入存档后用它垫底，否则进游戏后只学几十条新经历，会把学过的忘掉。
+        """
+        for k in range(rounds):
+            p, t = Patient(self), 0.0
+            r = dict(health=int(self.rng.choice((100, 100, 70, 40, 20))), shield=int(self.rng.choice((50, 25, 0, 0))), taken=0, dealt=0)
+            r.update(batteries=int(self.rng.integers(0, 3)), kits=int(self.rng.integers(0, 3)))
+            arrive, leave = (self.rng.uniform(0, 16, 2) if self.rng.random() < 0.6 else (99, 99))  # 敌人何时出现、出现多久
+            while t < 16 and r["health"] > 0:
+                sight = arrive <= t < arrive + leave
+                p.tick(r, sight, t)
+                r, t = dict(r), t + TICK
+                if p.kind and t - p.began >= (BATTERY_TIME if p.kind == "battery" else KIT_TIME):
+                    r.update(dict(shield=50, batteries=p.count - 1) if p.kind == "battery" else dict(health=100, kits=p.count - 1))
+                if sight:
+                    r["dealt"] += 0 if p.kind else 12
+                    block = min(12, r["shield"])
+                    r.update(taken=r["taken"] + 12, shield=r["shield"] - block, health=r["health"] - 12 + block)
+            p.close(0.0 if r["health"] > 0 else -2.0)
+            if study and k % 2:
+                self.learn(20)
+        self.count = 9000  # 进游戏后少随便试
+
     def restore(self, path):
         self.net.load_state_dict(torch.load(path, weights_only=True))
         self.slow.load_state_dict(self.net.state_dict())
-        self.count = 9000  # 已经学过，少随便试
+        self.count = 3000
+        self.rehearse(800, study=False)  # 结束时把 count 设为 9000
 
     def table(self):
         """几种典型情形下的选择，便于查看。"""

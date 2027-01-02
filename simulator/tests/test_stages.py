@@ -6,6 +6,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "r5r"), str(ROOT / "linux"), str(ROOT)]
@@ -167,6 +168,54 @@ def hurt(health=100, shield=50, batteries=1, kits=1, taken=0):
     return dict(health=health, shield=shield, batteries=batteries, kits=kits, taken=taken, dealt=0)
 
 
+class Talking(unittest.TestCase):
+    def rows(self):
+        who = lambda x, y, out=False: dict(pos=[x, y, 0.0], out=out, left=150)
+        return [who(0, 0), who(100, 0), who(0, 300), who(400, 300)]
+
+    def test_ping_is_seen_from_the_readers_side(self):
+        from talk import Board
+
+        board, rows = Board(4), self.rows()
+        board.spot(1, rows, [3], 45.0, 10.0)  # 1 号在 (100, 0)，敌人在 (400, 300)，正好 45°
+        self.assertEqual(board.pings[1][:2], (400, 300))
+        got = board.read(0, [1], rows, 0.0, 10.0)  # 0 号面朝 +x，左边是 +y
+        self.assertEqual(len(got), 2)
+        self.assertAlmostEqual(got[0][4], 0.2)  # 队友在正前方 100
+        self.assertAlmostEqual(got[0][7], -0.6)  # 敌人在左前方
+        self.assertAlmostEqual(got[0][8], 0.8)
+        self.assertEqual(sum(got[1]), 0)
+
+    def test_silent_until_taught_and_without_mates(self):
+        import torch
+        from talk import FACTS, MATES, SLOT, Talk
+
+        talk, facts, slots = Talk(16, 7), torch.rand(5, MATES, FACTS), torch.rand(5, MATES, SLOT)
+        self.assertEqual(talk.read(facts, slots, torch.ones(5, 1)).abs().max().item(), 0)
+        torch.nn.init.ones_(talk.out.weight)
+        facts[:, :, 0] = 0
+        self.assertEqual(talk.read(facts, slots, torch.ones(5, 1)).abs().max().item(), 0)
+
+    def test_learns_a_word_nobody_defined(self):
+        """写的人看到 0 或 1，读的人只看便签也要猜对：说明梯度能从读的人传回写的人。"""
+        import torch
+        from talk import FACTS, MATES, Talk
+
+        torch.manual_seed(0)
+        talk, facts = Talk(8, 2), torch.zeros(64, MATES, FACTS)
+        facts[:, 0, 0] = 1
+        tune = torch.optim.Adam(talk.parameters(), 3e-3)
+        for _ in range(200):
+            secret = torch.randint(2, (64,))
+            token = torch.nn.functional.one_hot(secret, 8).float()
+            slots = torch.stack((talk.write(token, torch.zeros_like(facts)), torch.zeros(64, 8)), 1)
+            guess = talk.read(facts, slots, torch.zeros(64, 1))
+            tune.zero_grad()
+            torch.nn.functional.cross_entropy(guess, secret).backward()
+            tune.step()
+        self.assertGreater((guess.argmax(1) == secret).float().mean().item(), 0.95)
+
+
 class Healing(unittest.TestCase):
     def test_remedy(self):
         from medic import remedy
@@ -176,6 +225,7 @@ class Healing(unittest.TestCase):
         self.assertEqual(remedy(hurt(health=30)), "kit")
         self.assertIsNone(remedy(hurt(health=30, shield=0, batteries=0, kits=0)))
 
+    @patch("medic.AILING", 0)
     def test_one_battery(self):
         """按一次键、坚持到数量减少，然后把补回的护盾记作收益。"""
         from medic import Medic, Patient
@@ -190,6 +240,7 @@ class Healing(unittest.TestCase):
         self.assertEqual(medic.memory[-1][2], 1.0)
         self.assertEqual(medic.memory[-1][4], 0.0)
 
+    @patch("medic.AILING", 0)
     def test_damage_is_not_healing(self):
         from medic import Medic, Patient
 

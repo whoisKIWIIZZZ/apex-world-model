@@ -26,7 +26,8 @@ from duel_env import turn_scale
 from seek import Lead
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
-from squad_task import DEADLINE, LIFE, OVERVIEW, aims, astray, ending, facing, left, moment, outcome, overview, settled, side, struck, winner
+from squad_task import DEADLINE, LIFE, OVERVIEW, aims, astray, ending, facing, left, moment, group, outcome, overview, settled, side, struck, winner
+from talk import EVERY, FACTS, MATES, SLOT, Board, Talk
 from torch import nn
 from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
 
@@ -41,6 +42,8 @@ TURN = float(os.environ.get("R5C_SPREAD", 30))  # 出生朝向最多偏多少度
 PAST, SCRIPT = 0.2, 0.15  # 对手是过去的存档、脚本的回合比例
 LONGEST = round(DEADLINE * HZ * COUNT) + 2 * COUNT
 BATCH = 4500
+TALK = os.environ.get("R5C_TALK") == "1"  # 队友之间用便签交流，见 talk.py
+MUTE = 0.3  # 自博弈里这么多回合让随机一队看不到便签，用来比较交流有没有用
 WON = {1: 1, -1: 0, 0: None}
 KEEP_EVERY = 10  # 每这么多次更新存一份到对手池
 # 横移用的动作：左、右，各带跳、带蹲
@@ -51,6 +54,18 @@ SIDE = {m: k % 2 for k, m in enumerate(SWAY)}
 class SquadTrainer(base.Trainer):
     def __init__(self, env, encoder):
         super().__init__(env, encoder)
+        if TALK:
+            torch.manual_seed(42)
+            for agent in (self.agent, self.initial):
+                agent.talk = Talk(GRID[2], sum(base.HEADS)).cuda()
+            if (saved := os.environ.get("R5C_RESUME")) and Path(saved).exists():
+                old = {k[5:]: v for k, v in torch.load(saved, weights_only=True, map_location="cuda").items() if k.startswith("talk.")}
+                if old:
+                    self.agent.talk.load_state_dict(old)
+            self.initial.talk.load_state_dict(self.agent.talk.state_dict())
+            self.facts = torch.zeros((CAPACITY, MATES, FACTS), device="cuda")
+            self.slots = torch.zeros((CAPACITY, MATES, SLOT), device="cuda")
+            self.writers = torch.full((CAPACITY, MATES), -1, device="cuda")  # 便签是队友看着哪一帧写的
         self.judge = nn.Sequential(nn.Linear(OVERVIEW, 128), nn.Tanh(), nn.Linear(128, 128), nn.Tanh(), nn.Linear(128, 1)).cuda()
         if (saved := os.environ.get("R5C_JUDGE")) and Path(saved).exists():
             self.judge.load_state_dict(torch.load(saved, weights_only=True))
@@ -63,7 +78,7 @@ class SquadTrainer(base.Trainer):
         ], eps=1e-5)  # fmt: skip
         self.replay, self.drills = deque(maxlen=14), int(os.environ.get("R5C_DRILLS", 200))
         self.states = torch.zeros((CAPACITY, OVERVIEW), device="cuda")
-        self.past = copy.deepcopy(self.initial)
+        self.past = copy.deepcopy(self.initial)  # 含便签部分
         if os.environ.get("R5C_RELEARN") == "move":
             self.agent.relearn_moving()
             print("走位习惯已重置", flush=True)
@@ -75,8 +90,50 @@ class SquadTrainer(base.Trainer):
         self.drilling, self.versus, self.still = False, 0.0, False
 
     def assess(self, old, now):
-        heads, _ = super().assess(old, now)
+        board = None
+        if TALK and (self.facts[now, :, 0] > 0).any():  # 暗号重新算一遍，梯度才能传给写的人
+            who = self.writers[now]
+            have = who >= 0
+            slots = torch.zeros((*who.shape, SLOT), device="cuda")
+            if have.any():
+                slots = slots.index_put(have.nonzero(as_tuple=True), self.write(self.agent, who[have]))
+            board = self.facts[now], slots
+        pair = torch.stack((self.bank[old], self.bank[now]), 1)
+        heads, _ = self.agent(pair, self.sounds[now], self.zooms[now], self.memories[now], self.allowed[now], board)
         return heads, self.judge(self.states[now])[:, 0]
+
+    def write(self, agent, at):
+        """第 at 帧画面的主人写下的暗号。"""
+        grid = self.bank[at].float()
+        with torch.no_grad():
+            token = grid.flatten(1, 2)[torch.arange(len(grid), device="cuda"), agent.heat(grid).argmax(1)]
+        return agent.talk.write(token, self.facts[at])
+
+    def notes(self, now):
+        return (self.facts[now].clone(), self.slots[now].clone()) if TALK else ()
+
+    @torch.no_grad()
+    def consult(self, kind, mine, at, out, k):
+        """把队友便签的影响加到动作打分上，并在该改写的时候改写自己的便签。"""
+        n, board, rows = len(out), self.board, self.env.history[-1][1]
+        self.facts[at : at + n] = torch.tensor(board["facts"], device="cuda", dtype=torch.float32)
+        self.slots[at : at + n], self.writers[at : at + n] = 0, -1
+        for i, mates in enumerate(board["mates"]):
+            for m, j in enumerate(mates[:MATES]):
+                if board["by"][j] >= 0:
+                    self.slots[at + i, m], self.writers[at + i, m] = board["slot"][j], board["by"][j]
+        sight = torch.tensor(out[:, -3:-2], device="cuda", dtype=torch.float32)
+        for s in (0, 1):
+            part = slice(at + s * EACH, at + (s + 1) * EACH)
+            agent = self.agent if s == mine or kind in ("self", "script") else self.initial if kind == "first" else self.past
+            out[s * EACH : (s + 1) * EACH, :-4] += agent.talk.read(self.facts[part], self.slots[part], sight[s * EACH : (s + 1) * EACH]).cpu().numpy()
+            if k % round(EVERY * HZ) == 0:
+                for i, words in enumerate(self.write(agent, torch.arange(part.start, part.stop, device="cuda"))):
+                    who = s * EACH + i
+                    if rows[who]["out"]:  # 出局后不再改写，最后一张留着
+                        continue
+                    board["slot"][who], board["by"][who] = words, at + who
+        return out
 
     def infer(self, kind, mine, old, at):
         """mine 为用当前策略的那一队；kind 是另一队的来历。"""
@@ -121,6 +178,8 @@ class SquadTrainer(base.Trainer):
         seen, used, k = [False] * n, 1, 0
         held = np.zeros((n, 6), int)
         heard = np.zeros((n, HEARD, 2 * BANDS), np.float32)
+        board = self.board = dict(pings=Board(n), slot=[None] * n, by=[-1] * n)
+        muted = int(self.rng.integers(2)) if TALK and kind == "self" and self.rng.random() < MUTE else None
         swing = False  # 这一帧是否由程序新选了走位
         tracks = [dict(teach=[], now=[], old=[], act=[], mask=[], logp=[], reward=[], note=[]) for _ in range(n)]
         loop, age, last, stale, parts = [], [], time.monotonic(), 0, []
@@ -156,6 +215,14 @@ class SquadTrainer(base.Trainer):
                 self.zooms[at : at + n, 1] -= torch.tensor([x.rate() * self.lead for x in leads], device="cuda", dtype=torch.float32)
             self.memories[at : at + n] = torch.tensor([m.recall(y) for m, y in zip(minds, yaws)], device="cuda", dtype=torch.float32)
             out = self.infer(kind, mine, old, at).float().cpu().numpy().astype(np.float64)
+            if TALK:
+                clock = time.monotonic()
+                board["mates"] = [[] if side(i, n) == muted else [j for j in group(rows, i, True) if j != i] for i in range(n)]
+                board["facts"] = [board["pings"].read(i, board["mates"][i], rows, yaws[i], clock) for i in range(n)]
+                if any(board["mates"]):
+                    out = self.consult(kind, mine, at, out, k)
+                else:
+                    self.facts[at : at + n], self.slots[at : at + n], self.writers[at : at + n] = 0, 0, -1
             marks.append(time.monotonic())
             out, (_, sight, yaw, stage) = out[:, :-4], out[:, -4:].T
             sees = sight > 0.5
@@ -181,6 +248,8 @@ class SquadTrainer(base.Trainer):
                 env.script([i for i in range(n) if i not in learn])
             for i, mind in enumerate(minds):
                 leads[i].note(sees[i], stamps[i], views[i][1], yaw[i])
+                if TALK and sees[i] and living[i]:
+                    board["pings"].spot(i, rows, [j for j in group(rows, i, False) if not rows[j]["out"]], views[i][1] - yaw[i], time.monotonic())
                 mind.note(sees[i], views[i][1], yaw[i], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
             now = time.monotonic()
             parts.append(np.diff([*marks, now]) * 1000)
@@ -217,7 +286,7 @@ class SquadTrainer(base.Trainer):
         metrics = dict(
             round=self.round, kind=kind, lead=round(self.lead, 3), sway=self.sway, mine=mine, winner=best, left=left(final), seconds=round(final[0]["time"] - env.start, 1), frames=k,
             gap=round(gap), dealt=[round(r["dealt"]) for r in final], downs=[r["downs"] for r in final],
-            faced=round(float(np.mean([s is True for s in seen])), 2), confused=confused, doubt=self.doubt,  # doubt：把握度门槛 → [漏看, 误认]
+            faced=round(float(np.mean([s is True for s in seen])), 2), muted=muted, confused=confused, doubt=self.doubt,  # doubt：把握度门槛 → [漏看, 误认]
            
             visible=round(float(np.mean([bool(r["see"]) for _, h in history for r in h if not r["out"]])), 2),
             ads=round(float(np.mean([a[4] for t in tracks for a in t["act"]])), 2),
