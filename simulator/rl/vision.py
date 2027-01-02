@@ -80,6 +80,11 @@ class Localization(nn.Module):
         logits, inventory = self(grid)
         delta = self.centers - labels[:, None, :2]
         heat = (-delta.square().sum(-1) / (2 * 8.0**2)).softmax(-1)
+        if labels.shape[1] > 4:  # 多人局：第 4 列起每三列是一个敌人的 u、v、看得见；目标平均分给所有看得见的敌人
+            foes = labels[:, 4:13].reshape(-1, 3, 3)
+            each = (-(self.centers - foes[:, :, None, :2]).square().sum(-1) / (2 * 8.0**2)).softmax(-1)
+            count = foes[:, :, 2:].sum(1).clamp(min=1)
+            heat = (each * foes[:, :, 2:]).sum(1) / count
         ce = torch.nn.functional.cross_entropy
         spatial = ce(logits, heat, reduction="none")
         return (spatial * labels[:, 2]).mean() + ce(

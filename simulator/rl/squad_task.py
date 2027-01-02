@@ -97,10 +97,11 @@ def moment(history, times, t):
 
 
 def aims(history, times, t, i, view, focal, scale):
-    """一帧画面的监督：(准星该对的对手, 看得见的队友们, 最近对手的方位)。
+    """一帧画面的监督：(准星该对的对手, 所有看得见的人, 看得见的队友们, 最近对手的方位)。
 
     准星对离画面中心最近的可见对手，避免在两个人之间来回换。
-    前两项都是 duel_task.label 的 (u, v, 看得见, 扳机类别)。
+    第一项是 duel_task.label 的 (u, v, 看得见, 扳机类别)；
+    第二项依次为三个对手、两个队友，各占 (u, v, 看得见) 三个数，人少时补零。
     """
     rows = moment(history, times, t)
     eye = moment(history, times, t + AHEAD)[i]["eye"]
@@ -113,6 +114,10 @@ def aims(history, times, t, i, view, focal, scale):
     shown = [m for m in (mark(j, True) for j in me["see"] if j in alive) if m[2]]
     best = min(shown, key=lambda m: math.hypot(m[0], m[1]), default=(0.0, 0.0, False, 2 if me["clip"] == 0 else 0))
     mates = [m[:2] for m in (mark(j, True) for j in me["near"]) if m[2]]
+    spots = []
+    for room, marks in ((FOES, [m[:2] for m in shown]), (MATES, mates)):
+        for k in range(room):
+            spots += [*marks[k], 1.0] if k < len(marks) else [0.0, 0.0, 0.0]
     toward = (0.0, 1.0, 0.0)
     if alive:
         x, y = min(((rows[j]["pos"][0] - eye[0], rows[j]["pos"][1] - eye[1]) for j in alive), key=lambda d: math.hypot(*d))
@@ -121,7 +126,7 @@ def aims(history, times, t, i, view, focal, scale):
             (x * math.sin(yaw) - y * math.cos(yaw)) / far,
             (x * math.cos(yaw) + y * math.sin(yaw)) / far, math.log2(far / 300),
         )  # fmt: skip
-    return best, mates, toward
+    return best, spots, mates, toward
 
 
 def overview(rows, i, start, deadline=DEADLINE):

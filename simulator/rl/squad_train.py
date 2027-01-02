@@ -182,8 +182,8 @@ class SquadTrainer(base.Trainer):
             t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
             t["label"], t["bearing"], t["goods"], views = [], [], [], []
             for stamp, view, zoom, saw in t.pop("note"):
-                best, mates, toward = aims(history, times, stamp, i, view, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom), SCALE)
-                t["label"].append(best)
+                best, spots, mates, toward = aims(history, times, stamp, i, view, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom), SCALE)
+                t["label"].append((*best, *spots))
                 t["bearing"].append(toward)
                 rows = moment(history, times, stamp)
                 t["goods"].append((0.0, 0.0, 0.0, 2, 0.0, 2 + (rows[i]["clip"] > 0)))
@@ -197,6 +197,18 @@ class SquadTrainer(base.Trainer):
                 self.states[torch.tensor(t["now"], device="cuda")] = states
                 t["value"] = self.judge(states)[:, 0].tolist()
         return [round(float(np.mean(x)), 2) if len(x) >= 10 else None for x in (alone, missed)]
+
+    @torch.no_grad()
+    def aim_error(self, now, labels):
+        """热图峰值离最近的可见敌人多少度（中位数），训练该批之前测。"""
+        ids = (labels[:, 2] > 0).nonzero()[:, 0]
+        if len(ids) < 10:
+            return None
+        ids = ids[torch.randperm(len(ids), device="cuda")[:512]]
+        xy = self.agent.eyes.localizer.centers[self.agent.heat(self.bank[now[ids]].float()).argmax(1)]
+        foes = labels[ids, 4:13].reshape(-1, 3, 3)
+        gap = (foes[..., :2] - xy[:, None]).norm(dim=-1) + 1e6 * (foes[..., 2] == 0)
+        return round(math.degrees(math.atan(gap.amin(1).median().item() / FOCAL)), 2)
 
     def update(self, tracks):
         row = super().update(tracks)

@@ -169,9 +169,15 @@ class Agent(nn.Module):
         """(看得见的概率的 logit, 水平方向)。"""
         focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
         eyes = self.eyes.localizer
-        peak = eyes.heatmap(grid).flatten(1).argmax(1)
-        token = grid.flatten(1, 2)[torch.arange(len(grid), device=grid.device), peak]
-        return self.sight(token), eyes.point(grid, focal)[0]
+        heat = self.heat(grid)
+        token = grid.flatten(1, 2)[torch.arange(len(grid), device=grid.device), heat.argmax(1)]
+        return self.sight(token), eyes.refine(heat, focal)[0]
+
+    def heat(self, grid):
+        """对手热图。多人局里稍微偏向画面中心，几个敌人同样明显时先打离准星近的。"""
+        head = self.eyes.localizer
+        heat = head.heatmap(grid).flatten(1)
+        return heat - head.centers.norm(dim=1) / (30 * SCALE) if self.strict else heat
 
     def evaluate(self, pairs, sound, aim, memory):
         """全部动作头的 logits、价值、看得见目标的概率、目标水平方向（度）、阶段。
@@ -190,7 +196,7 @@ class Agent(nn.Module):
             if self.strict:
                 sight = sight.sigmoid()
                 head = self.eyes.localizer
-                right, down, _ = head.refine(head.heatmap(grid).flatten(1), FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom))
+                right, down, _ = head.refine(self.heat(grid), FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom))
                 fire = torch.cat((1 - sight, sight), 1).clamp(min=0.0025).log()
                 eyes = torch.cat((eyes[:, :-GUIDANCE], head.steer(right, down, sight, zoom, aim[:, 1:]), fire, eyes[:, -2:]), 1)
             else:
@@ -567,6 +573,19 @@ class Trainer:
         miss = (self.agent.items.centers[heat.argmax(1)] - truth[rows, :2]).norm(dim=1).median().item()
         return [*scores, math.degrees(math.atan(miss / FOCAL))]
 
+    def tell_apart(self, grid, truth):
+        """直接取敌人、队友所在格子的特征教“是不是敌人”，不必等只有队友的画面。"""
+        people = truth[:, 4:19].reshape(-1, 5, 3)  # 三个敌人、两个队友
+        centers = self.agent.eyes.localizer.centers
+        cell = (centers - people[:, :, None, :2]).square().sum(-1).argmin(-1)
+        token = grid.flatten(1, 2).gather(1, cell[..., None].expand(-1, -1, grid.shape[-1]))
+        guess, shown = self.agent.sight(token)[..., 0], people[..., 2]
+        # 队友和敌人叠在一起时不教。
+        apart = ((cell[:, 3:, None] != cell[:, None, :3]) | (shown[:, None, :3] == 0)).all(-1).float()
+        foe = (nn.functional.softplus(-guess[:, :3]) * shown[:, :3]).sum() / shown[:, :3].sum().clamp(min=1)
+        mate = (nn.functional.softplus(guess[:, 3:]) * shown[:, 3:] * apart).sum() / (shown[:, 3:] * apart).sum().clamp(min=1)
+        return foe + mate
+
     def assess(self, old, now):
         """一批画面的动作分布和价值；多人版用全局状态另算价值。"""
         return self.agent(torch.stack((self.bank[old], self.bank[now]), 1), self.sounds[now], self.zooms[now], self.memories[now], self.allowed[now])
@@ -640,6 +659,8 @@ class Trainer:
             # 多人局里九成画面都有敌人，按出现次数平衡，否则学不会“这是队友”。
             weight = torch.where(shown > 0, 0.5 / shown.mean().clamp(0.02, 1), 0.5 / (1 - shown.mean()).clamp(0.02, 1)) if self.agent.strict else None
             loss = loss + nn.functional.binary_cross_entropy_with_logits(sight[:, 0], shown, weight)
+            if self.agent.strict:
+                loss = loss + self.tell_apart(frames[ids].float(), truth[ids])
             loss = loss + nn.functional.cross_entropy(seek, turn[ids])
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()

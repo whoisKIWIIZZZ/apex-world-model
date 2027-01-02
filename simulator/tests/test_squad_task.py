@@ -26,13 +26,15 @@ class SquadTask(unittest.TestCase):
     def test_teammate_is_never_the_target(self):
         rows = [man(0, 0, near=[1]), man(200, 0), man(300, 150, 180), man(300, 200, 180)]
         history = [(0.0, rows), (1.0, rows)]
-        best, mates, toward = q.aims(history, [0.0, 1.0], 0.5, 0, (0.0, 0.0), 160, 2)
+        best, spots, mates, toward = q.aims(history, [0.0, 1.0], 0.5, 0, (0.0, 0.0), 160, 2)
         self.assertFalse(best[2])
         self.assertEqual(len(mates), 1)
         self.assertLess(toward[0], 0)  # 最近的对手在左边（y 正方向）
         rows[0]["see"] = [2, 3]
-        best, _, _ = q.aims(history, [0.0, 1.0], 0.5, 0, (0.0, 0.0), 160, 2)
+        best, spots, _, _ = q.aims(history, [0.0, 1.0], 0.5, 0, (0.0, 0.0), 160, 2)
         self.assertTrue(best[2])
+        self.assertEqual(len(spots), 15)
+        self.assertEqual([spots[k] for k in (2, 5, 8, 11, 14)], [1, 1, 0, 1, 0])
         self.assertAlmostEqual(best[0], -160 * 150 / 300, places=3)  # 选离中心近的 2 号
 
     def test_round_result(self):
