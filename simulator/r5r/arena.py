@@ -86,6 +86,8 @@ USE=[("		if( Gamemode() == eGamemodes.fs_snd && itemName == \"snd_bomb\" || Game
 DROP=[("		ent.SetWeaponMods( mods )\n","		try { ent.SetWeaponMods( mods ) } catch ( badMods ) { printt( \"RL 掉落的枪不带配件\", ent ) }\n",2)]
 # 越过战区边界 15 秒会被处死；竞技场里不用，否则训练时有人真死
 BOUNDS=[("	if(GetGameState() != eGameState.Playing)\n		return\n","	if( GetGameState() != eGameState.Playing || Gamemode() == eGamemodes.fs_snd )\n		return\n")]
+# 换枪时客户端遍历旧编号表；编号被刚飞出的子弹占用、子弹还没有脚本对象时会报错，所有客户端一起退回菜单。直接比编号，不取物体
+VARS=[("				entity checkEnt = GetEntityFromEncodedEHandle( eHandle )\n				if ( ent != checkEnt )\n","				if ( ent.GetEncodedEHandle() != eHandle )\n")]
 def patch(path,changes):
     raw=path.read_bytes().decode("utf-8","surrogateescape"); crlf="\r\n" in raw; s=raw.replace("\r\n","\n")
     for old,new,*n in changes:
@@ -96,6 +98,7 @@ def overlay(src,players=6):
     api=(Path(__file__).parent/"rl_api.nut").read_bytes()
     return {V+"_gamemode_snd.nut":patch(src/(V+"_gamemode_snd.nut"),SERVER)+api,V+"cl_gamemode_snd.nut":patch(src/(V+"cl_gamemode_snd.nut"),CLIENT),V+"sh_gamemode_snd.nut":patch(src/(V+"sh_gamemode_snd.nut"),SHARED),
             "platform/scripts/vscripts/sh_survival_loot.gnut":patch(src/"platform/scripts/vscripts/sh_survival_loot.gnut",LOOT),
+            "platform/scripts/vscripts/sh_networkvars.gnut":patch(src/"platform/scripts/vscripts/sh_networkvars.gnut",VARS),
             "platform/scripts/vscripts/survival_loot.gnut":patch(src/"platform/scripts/vscripts/survival_loot.gnut",DROP),
             "platform/scripts/vscripts/mp/_base_gametype.gnut":patch(src/"platform/scripts/vscripts/mp/_base_gametype.gnut",BOUNDS),
             "platform/scripts/vscripts/weapons/mp_ability_consumable.nut":patch(src/"platform/scripts/vscripts/weapons/mp_ability_consumable.nut",USE),
