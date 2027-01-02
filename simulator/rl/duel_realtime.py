@@ -37,6 +37,7 @@ ACTED = [*(len(h) for h in ACTIONS), 2]  # 最后一个：是否开镜
 HEADS = [*ACTED, len(SEEK)]  # 大转身由单独的网络给出
 MEMORY = 5
 DRILL_SHARE = 0.25  # 进入蓝箱阶段后仍保留的转身练习比例
+ALIGN = float(os.environ.get("R5C_ALIGN", 0))  # 准星离人多少像素以内才倾向开火（高斯宽度）；0 为看见就开火
 REPLAY = int(os.environ.get("R5C_REPLAY", 1000))  # 每批最多留多少帧供识别部分反复练；每帧约 2 MB 显存，共留 14 批
 MOVE_HOLD, KEY_HOLD, AIM_HOLD = 18 * HZ // 60, -(-3 * HZ // 60), 12 * HZ // 60
 HEARD = 30  # 听最近 30 步（0.5 秒）
@@ -197,8 +198,13 @@ class Agent(nn.Module):
             if self.strict:
                 sight = sight.sigmoid()
                 head = self.eyes.localizer
-                right, down, _ = head.refine(self.heat(grid), FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom))
-                fire = torch.cat((1 - sight, sight), 1).clamp(min=0.0025).log()
+                focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
+                right, down, _ = head.refine(self.heat(grid), focal)
+                shoot = sight
+                if ALIGN:  # 准星离人越远越不该开火；扣掉已发出、画面还没反映的转动
+                    off = torch.cat((right - aim[:, 1:2], down - aim[:, 2:]), 1).norm(dim=1, keepdim=True)
+                    shoot = sight * torch.exp(-0.5 * (torch.deg2rad(off) * focal / ALIGN).square())
+                fire = torch.cat((1 - shoot, shoot), 1).clamp(min=0.0025).log()
                 eyes = torch.cat((eyes[:, :-GUIDANCE], head.steer(right, down, sight, zoom, aim[:, 1:]), fire, eyes[:, -2:]), 1)
             else:
                 sight = torch.maximum(sight.sigmoid(), eyes[:, -3:-2].exp())

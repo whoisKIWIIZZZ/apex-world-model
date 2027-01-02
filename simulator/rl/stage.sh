@@ -1,5 +1,7 @@
 # R5Reloaded 分阶段训练，30 Hz。需要 R5C_FRAMES；显卡不要和游戏共用。R5C_STAGE=<从第几阶段开始>，R5C_RESUME=<存档>。
 # R5C_REACH=<reach.json> 接着上次各类枪练到的距离。
+# 250 处腰射、600 处高倍镜下，人的半宽都约 12 像素
+export R5C_ALIGN="${R5C_ALIGN:-16}" R5C_DRILLS="${R5C_DRILLS:-400}"
 # 可选：R5C_SHOP、R5C_MEDIC 为商店和打药的存档；R5C_ORDERS、R5C_TEXT 为文字指令的存档和文本模型目录。
 set -eu
 cd "$(dirname "$0")"

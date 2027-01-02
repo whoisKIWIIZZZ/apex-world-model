@@ -82,6 +82,10 @@ LOOT=[('healthPickup.lootData = SURVIVAL_Loot_GetLootDataByRef( "snd_bomb" )','h
 USE=[("		if( Gamemode() == eGamemodes.fs_snd && itemName == \"snd_bomb\" || Gamemode() != eGamemodes.fs_snd )\n","		if( itemName != \"\" )\n"),  # 原来在这个模式里打药不扣数量
      ('bomb.lootData = SURVIVAL_Loot_GetLootDataByRef( "snd_bomb" )','bomb.lootData = SURVIVAL_Loot_GetLootDataByRef( "health_pickup_health_small" )'),
      ("	if( Gamemode() == eGamemodes.fs_snd )\n		file.consumableUseOrder.append( eConsumableType.SND_BOMB )\n","")]
+# 有的枪登记的配件不存在，人死后掉落时会让服务端脚本整个停掉；装不上就掉裸枪
+DROP=[("		ent.SetWeaponMods( mods )\n","		try { ent.SetWeaponMods( mods ) } catch ( badMods ) { printt( \"RL 掉落的枪不带配件\", ent ) }\n",2)]
+# 越过战区边界 15 秒会被处死；竞技场里不用，否则训练时有人真死
+BOUNDS=[("	if(GetGameState() != eGameState.Playing)\n		return\n","	if( GetGameState() != eGameState.Playing || Gamemode() == eGamemodes.fs_snd )\n		return\n")]
 def patch(path,changes):
     raw=path.read_bytes().decode("utf-8","surrogateescape"); crlf="\r\n" in raw; s=raw.replace("\r\n","\n")
     for old,new,*n in changes:
@@ -92,5 +96,7 @@ def overlay(src,players=6):
     api=(Path(__file__).parent/"rl_api.nut").read_bytes()
     return {V+"_gamemode_snd.nut":patch(src/(V+"_gamemode_snd.nut"),SERVER)+api,V+"cl_gamemode_snd.nut":patch(src/(V+"cl_gamemode_snd.nut"),CLIENT),V+"sh_gamemode_snd.nut":patch(src/(V+"sh_gamemode_snd.nut"),SHARED),
             "platform/scripts/vscripts/sh_survival_loot.gnut":patch(src/"platform/scripts/vscripts/sh_survival_loot.gnut",LOOT),
+            "platform/scripts/vscripts/survival_loot.gnut":patch(src/"platform/scripts/vscripts/survival_loot.gnut",DROP),
+            "platform/scripts/vscripts/mp/_base_gametype.gnut":patch(src/"platform/scripts/vscripts/mp/_base_gametype.gnut",BOUNDS),
             "platform/scripts/vscripts/weapons/mp_ability_consumable.nut":patch(src/"platform/scripts/vscripts/weapons/mp_ability_consumable.nut",USE),
             "platform/playlists_r5_patch.txt":patch(src/"platform/playlists_r5_patch.txt",[("		fs_scenarios\n		{\n			inherit defaults\n			vars\n",PLAYLIST.replace("max_players 6",f"max_players {players}")+"		fs_scenarios\n		{\n			inherit defaults\n			vars\n")])}

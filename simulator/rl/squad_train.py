@@ -51,7 +51,7 @@ class SquadTrainer(base.Trainer):
         self.optimizer = torch.optim.Adam([
             dict(params=rest, lr=rate), dict(params=sees, lr=1e-3), dict(params=list(self.judge.parameters()), lr=5e-4),
         ], eps=1e-5)  # fmt: skip
-        self.replay, self.drills = deque(maxlen=14), 200
+        self.replay, self.drills = deque(maxlen=14), int(os.environ.get("R5C_DRILLS", 200))
         self.states = torch.zeros((CAPACITY, OVERVIEW), device="cuda")
         self.past = copy.deepcopy(self.initial)
         self.agent.strict = self.past.strict = True  # 起点模型保持原样，作对照
