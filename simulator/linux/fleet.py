@@ -28,10 +28,11 @@ HOME = Path(os.environ.get("R5C_FLEET", "."))
 FRAMES = Path(os.environ.get("R5C_FRAMES", "/dev/shm/r5c-multi"))
 STATE = FRAMES / "fleet.json"
 CACHE = Path(os.environ["R5C_GLCACHE"]) if "R5C_GLCACHE" in os.environ else None  # 沙箱家目录下的 .cache/nvidia/GLCache
+SESSIONS = Path(os.environ["R5C_SESSIONS"]) if "R5C_SESSIONS" in os.environ else None  # 附加客户端的会话目录
 KEEP = 100 << 30  # 给磁盘留的余量
 TICK = os.sysconf("SC_CLK_TCK")
 # 工作线程默认跟 CPU 数走，多数在空转；2 个时每帧 CPU 约少三成，帧率反而更高。
-THREADS = "-numworkerthreads 2"
+THREADS = os.environ.get("R5C_THREADS", "-numworkerthreads 2")
 SIZE, HD = (1280, 720), (1920, 1080)  # 游戏不接受低于 720p 的窗口
 STALL = 20.0  # 这么久没有新画面算掉线
 
@@ -153,10 +154,38 @@ def join(n: int, hd: bool) -> None:
 
 def stop(n: int) -> None:
     inside(f'touch "$WINEPREFIX/drive_c/Games/r5c-clients/client-{n}.stop"')
-    until(lambda: f"{n} 号" not in processes(), 30, f"{n} 号退出")
+    gone = lambda: f"{n} 号" not in processes()  # noqa: E731
+    try:
+        until(gone, 20, f"{n} 号退出")
+    except TimeoutError:  # 主线程卡死时不会响应退出，端口也一直占着
+        for pid in processes().get(f"{n} 号", {"pids": []})["pids"]:
+            os.kill(pid, signal.SIGKILL)
+        until(gone, 15, f"{n} 号退出")
+
+
+def cap(fps: int, numbers: list[int]) -> None:
+    """改附加客户端的帧率上限。1 号没有命令队列，改不了。"""
+    for n in numbers:
+        sessions = sorted(SESSIONS.glob(f"*-client{n}")) if SESSIONS else []
+        if sessions:
+            queue = sessions[-1] / "console.queue"
+            count = int(queue.read_text().split()[0]) if queue.exists() else 0
+            fresh = queue.with_suffix(".next")
+            fresh.write_text(f"{count + 1} fps_max {fps}\n")
+            fresh.replace(queue)
 
 
 def add(numbers: list[int], hd: set[int]) -> None:
+    """显卡占满时后来者载入极慢（几分钟都进不来），所以期间给已在场的限帧。"""
+    there = [n for n in load()["clients"] if n > 1 and n not in numbers]
+    cap(15, there)
+    try:
+        enter(numbers, hd)
+    finally:
+        cap(60, there)
+
+
+def enter(numbers: list[int], hd: set[int]) -> None:
     state = load()
     start = time.monotonic()
     for n in numbers:
