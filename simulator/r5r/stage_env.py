@@ -234,8 +234,12 @@ class StageEnv(SquadDuel):
     def recoil(self, until):
         if not self.kick:
             return False
-        if not self.kick.wait(until):
+        if self.kick.wait(until):
+            self.late = 0
+        else:
             self.late += 1
+            if self.late >= 5:  # 没有后坐力的标签会教它不压枪，宁可停下来
+                raise RuntimeError("连续五回合读不到后坐力日志")
             print("后坐力日志没到齐，第", self.late, "次", flush=True)
         return True
 

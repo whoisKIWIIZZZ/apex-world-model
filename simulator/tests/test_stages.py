@@ -79,6 +79,23 @@ class Recoil(unittest.TestCase):
         self.assertEqual(kick(0, mono), (0.0, 0.0))
         self.assertEqual(len(kick.times[1]), 2)  # 没写完的行留到下次
 
+    def test_survives_log_rotation(self):
+        """日志写满改名后，旧文件的尾巴和新文件都要读到。"""
+        line = lambda t, v: f"[{datetime.fromtimestamp(time.time() + t).isoformat(sep=' ', timespec='milliseconds')}] [1.0] Script(C):RV1|{v}|0\n"
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "a" / "script.log"
+            log.parent.mkdir()
+            log.write_text("x" * 5000 + "\n")
+            kick = Kick(folder, 1)
+            for n in range(1, 4):
+                with log.open("a") as f:
+                    f.write(line(n, -n))
+                if n < 3:
+                    log.rename(log.with_name(f"script.{n}.log"))
+                    log.write_text(line(n + 0.5, -n - 0.5))
+                kick.poll()
+        self.assertEqual([m[0] for m in kick.moves[0]], [-1.0, -1.5, -2.0, -2.5, -3.0])
+
     def test_recoil_and_crouching_move_the_label_down(self):
         def rows(up):
             base = dict(row(1), angles=[0.0, 0.0], clip=5, left=150)

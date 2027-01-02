@@ -1,6 +1,7 @@
 """后坐力把镜头抬高多少：客户端脚本逐帧写进日志（arena.py 的 RL_View），这里按画面时刻查。只用来算训练标签。"""
 
 import bisect
+import os
 import re
 import time
 from datetime import datetime
@@ -15,23 +16,38 @@ class Kick:
     def __init__(self, folder, count):
         self.folder = Path(folder)
         # 只读从现在起新写的；旧会话里有同一编号的记录，混进来时间就乱了
-        self.at = {p: p.stat().st_size for p in self.folder.glob("*/script.log")}
+        self.files = {}
+        for path in self.folder.glob("*/script.log"):
+            self.files[path] = f = path.open("rb")
+            f.seek(0, os.SEEK_END)
+        self.rest = {}  # 每个文件末尾还没写完的半行
         self.times = [[] for _ in range(count)]
         self.moves = [[] for _ in range(count)]
+
+    def fresh(self, path):
+        """这份日志新写完的行。日志满 10 MB 会改名（script.1.log …）并新开一份，所以先读完手里的旧文件，再换到新的。"""
+        data = self.rest.pop(path, b"")
+        if path not in self.files:
+            self.files[path] = path.open("rb")
+        data += self.files[path].read()
+        try:
+            now = path.stat().st_ino
+        except FileNotFoundError:  # 正好在改名
+            now = None
+        if now is not None and now != os.fstat(self.files[path].fileno()).st_ino:
+            data += self.files[path].read()
+            self.files[path].close()
+            self.files[path] = path.open("rb")
+            data += b"\n" * (not data.endswith(b"\n")) + self.files[path].read()
+        end = data.rfind(b"\n") + 1
+        self.rest[path] = data[end:]
+        return data[:end].splitlines()
 
     def poll(self):
         """读新增的日志行。日志用墙钟，画面用单调时钟，同一台机器上只差一个常数。"""
         shift = time.time() - time.monotonic()
         for path in self.folder.glob("*/script.log"):
-            size = path.stat().st_size
-            if size <= self.at.setdefault(path, 0):
-                continue
-            with path.open("rb") as f:
-                f.seek(self.at[path])
-                data = f.read()
-            end = data.rfind(b"\n") + 1
-            self.at[path] += end
-            for line in data[:end].splitlines():
+            for line in self.fresh(path):
                 if m := LINE.match(line):
                     i = int(m[2]) - 1
                     if i < len(self.times):
