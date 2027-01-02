@@ -7,6 +7,8 @@
 用 Unix socket 而不是 TCP 端口，共享服务器上的其他用户无法访问。
 """
 
+import contextlib
+import fcntl
 import io
 import json
 import os
@@ -26,6 +28,10 @@ FOLDER = Path(sys.argv[1])
 SLOTS = 60
 ALIVE = 3.0  # 超过这么多秒没有新画面算掉线
 FPS, QUEUE = 60, 8  # 直播帧率；最多攒几帧再丢
+# R5C_NVENC=1 用显卡的编码单元，1080p 也几乎不占 CPU。
+NVENC = os.environ.get("R5C_NVENC") == "1"
+CODER = (["-c:v", "h264_nvenc", "-preset", "slow", "-rc", "vbr"] if NVENC
+         else ["-c:v", "libx264", "-preset", "veryfast", "-threads", "4"])  # fmt: skip
 BEAT = 30.0  # 训练程序每秒左右碰一次 training 文件；超过这么久没碰算没在训练
 WATCH = """<!doctype html><meta charset="utf-8"><title>R5C 直播</title>
 <style>body{margin:0;background:#111;height:100vh;display:flex;flex-direction:column;overflow:hidden}
@@ -40,7 +46,7 @@ b{color:#ff3b30}</style><div id="grid"></div><div id="idle">没开始训</div><d
 const train=new URLSearchParams(location.search).get("train")!=="0";
 let slots=[],big=0,key="",players=[];
 // 视频先攒够 LEAD 秒再播，网速抖动时不掉帧；断流后重新攒。
-const LEAD=6,MIME='video/mp4; codecs="avc1.640028"';
+const LEAD=6,MIME='video/mp4; codecs="avc1.64002a"';
 function play(slot,kbps){
  const v=document.createElement("video");v.muted=true;v.playsInline=true;
  let dead=false,ctl,url;
@@ -189,13 +195,16 @@ class Handler(BaseHTTPRequestHandler):
             _, _, (wide, high, kind, blank) = client.frames.read(raw=True)
         except (KeyError, ValueError, OSError, TimeoutError) as exc:
             return self.json({"error": str(exc)}, 503)
+        plain = kind.replace("a", "0")  # 透明度没用；显卡编码器能直接收这种格式，省掉逐帧转换
         coder = subprocess.Popen(
-            ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", kind, "-s", f"{wide}x{high}", "-r", str(FPS), "-i", "-",
-             "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.0",
+            ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", plain, "-s", f"{wide}x{high}", "-r", str(FPS), "-i", "-",
+             *CODER, "-pix_fmt", plain if NVENC else "yuv420p", "-profile:v", "high", "-level", "4.2",
              "-bf", "0", "-g", str(FPS), "-b:v", f"{kbps}k", "-maxrate", f"{kbps * 5 // 4}k", "-bufsize", f"{kbps}k",
              "-movflags", "empty_moov+default_base_moof+frag_keyframe", "-frag_duration", "250000", "-f", "mp4", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         )  # fmt: skip
+        with contextlib.suppress(OSError):  # 1080p 每秒约 500 MB，默认 64 KB 的管道跟不上
+            fcntl.fcntl(coder.stdin, 1031, 1 << 20)  # F_SETPIPE_SZ
         queue = deque(maxlen=QUEUE)
 
         def grab():

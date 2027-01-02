@@ -72,7 +72,7 @@ struct swapchain {
 
 static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
 static struct instance *instances;
-static struct device *devices;
+static struct device *_Atomic devices; // 查找不加锁：录制线程每次绘制都要查，抢锁会让它们互相等待
 static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct header *frames;
 static uint64_t sequence;
@@ -85,10 +85,8 @@ static struct instance *find_instance(void *h) {
     return i;
 }
 static struct device *find_device(void *h) {
-    pthread_mutex_lock(&registry);
-    struct device *d = devices;
+    struct device *d = atomic_load_explicit(&devices, memory_order_acquire);
     while (d && d->key != KEY(h)) d = d->next;
-    pthread_mutex_unlock(&registry);
     return d;
 }
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
@@ -472,7 +470,8 @@ static VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice h, const VkAllocationCa
     if (!h) return;
     struct device *d = find_device(h);
     pthread_mutex_lock(&registry);
-    for (struct device **p = &devices; *p; p = &(*p)->next) if (*p == d) { *p = d->next; break; }
+    if (devices == d) devices = d->next;
+    else for (struct device *p = devices; p; p = p->next) if (p->next == d) { p->next = d->next; break; }
     pthread_mutex_unlock(&registry);
     d->DestroyDevice(h, a);
     free(d);
@@ -483,7 +482,18 @@ struct mem { VkDeviceMemory handle; char *map; uint32_t type; };
 struct buf { VkBuffer handle; VkDeviceMemory memory; VkDeviceSize offset, size; VkDeviceAddress address; VkBufferUsageFlags usage; };
 #define TABLE 65536
 static struct mem mems[TABLE]; static struct buf bufs[TABLE];
-static pthread_rwlock_t track = PTHREAD_RWLOCK_INITIALIZER;
+// 读多写少：每个线程只锁自己那一片，写入时锁全部。共用一把锁时录制线程会互相拖慢。
+#define SHARDS 16
+static struct { _Alignas(64) pthread_rwlock_t lock; } track[SHARDS] = {[0 ... SHARDS - 1] = {PTHREAD_RWLOCK_INITIALIZER}};
+static unsigned shard(void) {
+    static _Atomic unsigned threads; static __thread unsigned mine; // 0 表示尚未分配
+    if (!mine) mine = 1 + atomic_fetch_add(&threads, 1) % SHARDS;
+    return mine - 1;
+}
+static void track_read(void) { pthread_rwlock_rdlock(&track[shard()].lock); }
+static void track_read_end(void) { pthread_rwlock_unlock(&track[shard()].lock); }
+static void track_write(void) { for (unsigned k = 0; k < SHARDS; k++) pthread_rwlock_wrlock(&track[k].lock); }
+static void track_write_end(void) { for (unsigned k = SHARDS; k--;) pthread_rwlock_unlock(&track[k].lock); }
 static unsigned slot_of(uint64_t h) { return (unsigned)((h * 0x9E3779B97F4A7C15ull) >> 48); }
 // 开放寻址表。删除的位置标记为 GONE，插入时复用，长时间运行也不会填满。
 #define GONE ((void *)1)
@@ -492,23 +502,45 @@ static unsigned slot_of(uint64_t h) { return (unsigned)((h * 0x9E3779B97F4A7C15u
     int hit = n < TABLE && table[k].handle == (h); \
     if (!hit && spot == TABLE && n < TABLE) spot = k; \
     hit ? &table[k] : (add) && spot < TABLE ? &table[spot] : NULL; })
+// 索引缓冲按地址排序，录制时二分查找。逐项扫描整张表会占掉大半 CPU。
+struct span { VkDeviceAddress from, to; VkBuffer handle; };
+static struct span *spans; static unsigned span_count, span_room; // 由 track 保护
+static unsigned span_at(VkDeviceAddress x) { // 起点不大于 x 的段数
+    unsigned lo = 0, hi = span_count;
+    while (lo < hi) { unsigned mid = (lo + hi) / 2; if (spans[mid].from <= x) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static void span_remove(VkBuffer h, VkDeviceAddress from) { // 需持有写锁
+    for (unsigned k = span_at(from); k-- && spans[k].from == from;)
+        if (spans[k].handle == h) { memmove(spans + k, spans + k + 1, (--span_count - k) * sizeof *spans); return; }
+}
+static void span_add(struct buf *b) { // 需持有写锁
+    if (span_count == span_room) {
+        unsigned room = span_room ? span_room * 2 : 1024; struct span *more = realloc(spans, room * sizeof *more);
+        if (!more) return;
+        spans = more; span_room = room;
+    }
+    unsigned k = span_at(b->address);
+    memmove(spans + k + 1, spans + k, (span_count++ - k) * sizeof *spans);
+    spans[k] = (struct span){b->address, b->address + b->size, b->handle};
+}
 static VKAPI_ATTR VkResult VKAPI_CALL TAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
     VkResult r = find_device(dev)->AllocateMemory(dev, i, a, out);
-    if (r == VK_SUCCESS) { pthread_rwlock_wrlock(&track); struct mem *m = FIND(mems, *out, 1); if (m) *m = (struct mem){*out, NULL, i->memoryTypeIndex}; pthread_rwlock_unlock(&track); }
+    if (r == VK_SUCCESS) { track_write(); struct mem *m = FIND(mems, *out, 1); if (m) *m = (struct mem){*out, NULL, i->memoryTypeIndex}; track_write_end(); }
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL TMapMemory(VkDevice dev, VkDeviceMemory h, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags f, void **p) {
     VkResult r = find_device(dev)->MapMemory(dev, h, off, size, f, p);
-    if (r == VK_SUCCESS) { pthread_rwlock_wrlock(&track); struct mem *m = FIND(mems, h, 0); if (m) m->map = (char *)*p - off; pthread_rwlock_unlock(&track); }
+    if (r == VK_SUCCESS) { track_write(); struct mem *m = FIND(mems, h, 0); if (m) m->map = (char *)*p - off; track_write_end(); }
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL TCreateBuffer(VkDevice dev, const VkBufferCreateInfo *c, const VkAllocationCallbacks *a, VkBuffer *out) {
     VkResult r = find_device(dev)->CreateBuffer(dev, c, a, out);
-    if (r == VK_SUCCESS) { pthread_rwlock_wrlock(&track); struct buf *b = FIND(bufs, *out, 1); if (b) *b = (struct buf){*out, 0, 0, c->size, 0, c->usage}; pthread_rwlock_unlock(&track); }
+    if (r == VK_SUCCESS) { track_write(); struct buf *b = FIND(bufs, *out, 1); if (b) *b = (struct buf){*out, 0, 0, c->size, 0, c->usage}; track_write_end(); }
     return r;
 }
 static void bound(VkBuffer h, VkDeviceMemory m, VkDeviceSize off) {
-    pthread_rwlock_wrlock(&track); struct buf *b = FIND(bufs, h, 0); if (b) { b->memory = m; b->offset = off; } pthread_rwlock_unlock(&track);
+    track_write(); struct buf *b = FIND(bufs, h, 0); if (b) { b->memory = m; b->offset = off; } track_write_end();
 }
 static VKAPI_ATTR VkResult VKAPI_CALL TBindBufferMemory(VkDevice dev, VkBuffer h, VkDeviceMemory m, VkDeviceSize off) { bound(h, m, off); return find_device(dev)->BindBufferMemory(dev, h, m, off); }
 static VKAPI_ATTR VkResult VKAPI_CALL TBindBufferMemory2(VkDevice dev, uint32_t n, const VkBindBufferMemoryInfo *i) {
@@ -517,23 +549,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL TBindBufferMemory2(VkDevice dev, uint32_t 
 }
 static VKAPI_ATTR VkDeviceAddress VKAPI_CALL TGetAddress(VkDevice dev, const VkBufferDeviceAddressInfo *i) {
     VkDeviceAddress x = find_device(dev)->GetBufferDeviceAddress(dev, i);
-    pthread_rwlock_wrlock(&track); struct buf *b = FIND(bufs, i->buffer, 0); if (b) b->address = x; pthread_rwlock_unlock(&track);
+    track_write(); struct buf *b = FIND(bufs, i->buffer, 0);
+    if (b && b->address != x && (b->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) {
+        if (b->address) span_remove(b->handle, b->address);
+        b->address = x; span_add(b);
+    }
+    track_write_end();
     return x;
 }
 static VKAPI_ATTR void VKAPI_CALL TFreeMemory(VkDevice dev, VkDeviceMemory h, const VkAllocationCallbacks *a) {
-    if (h) { pthread_rwlock_wrlock(&track); struct mem *m = FIND(mems, h, 0); if (m) *m = (struct mem){.handle = (VkDeviceMemory)GONE}; pthread_rwlock_unlock(&track); }
+    if (h) { track_write(); struct mem *m = FIND(mems, h, 0); if (m) *m = (struct mem){.handle = (VkDeviceMemory)GONE}; track_write_end(); }
     find_device(dev)->FreeMemory(dev, h, a);
 }
 static VKAPI_ATTR void VKAPI_CALL TDestroyBuffer(VkDevice dev, VkBuffer h, const VkAllocationCallbacks *a) {
-    if (h) { pthread_rwlock_wrlock(&track); struct buf *b = FIND(bufs, h, 0); if (b) *b = (struct buf){.handle = (VkBuffer)GONE}; pthread_rwlock_unlock(&track); }
+    if (h) { track_write(); struct buf *b = FIND(bufs, h, 0); if (b) { if (b->address) span_remove(h, b->address); *b = (struct buf){.handle = (VkBuffer)GONE}; } track_write_end(); }
     find_device(dev)->DestroyBuffer(dev, h, a);
 }
-static int by_address(VkDeviceAddress x, uint32_t size, struct buf *out) { // 需持有读锁
-    static __thread unsigned last;
-    struct buf *b = &bufs[last];
-    if (b->address && x >= b->address && x + size <= b->address + b->size && (b->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) { *out = *b; return 1; }
-    for (unsigned k = 0; k < TABLE; k++) { b = &bufs[k];
-        if (b->address && x >= b->address && x + size <= b->address + b->size && (b->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) { last = k; *out = *b; return 1; } }
+static int by_address(VkDeviceAddress x, uint32_t size, struct span *out) { // 需持有读锁
+    for (unsigned k = span_at(x); k--;) if (x + size <= spans[k].to) { *out = spans[k]; return 1; }
     return 0;
 }
 
@@ -553,37 +586,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateLayout(VkDevice dev, const VkIndirec
         l.index_offset = t[0].offset; l.draw_offset = t[1].offset; l.type_count = t[0].indexTypeCount;
         for (uint32_t k = 0; k < l.type_count; k++) { l.types[k] = t[0].pIndexTypes[k]; l.values[k] = t[0].pIndexTypeValues[k]; }
     }
-    pthread_rwlock_wrlock(&track);
+    track_write();
     unsigned k = 0; while (k < 256 && layouts[k].handle && layouts[k].handle != *out) k++;
     if (k < 256) layouts[k] = l;
-    pthread_rwlock_unlock(&track);
+    track_write_end();
     LOG("indirect layout: %s", l.simple && k < 256 ? "expanded to plain draws" : "left to the driver");
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice dev, VkIndirectCommandsLayoutNV h, const VkAllocationCallbacks *a) {
-    pthread_rwlock_wrlock(&track);
+    track_write();
     for (unsigned k = 0; k < 256; k++) if (h && layouts[k].handle == h) layouts[k] = (struct layout){0};
-    pthread_rwlock_unlock(&track);
+    track_write_end();
     find_device(dev)->DestroyIndirectCommandsLayoutNV(dev, h, a);
 }
 // 索引缓冲绑定和绘制状态对调用者而言在 DGC 之后本就是未定义的，vkd3d 会重新设置。
 static VKAPI_ATTR void VKAPI_CALL ExecuteGenerated(VkCommandBuffer cmd, VkBool32 pre, const VkGeneratedCommandsInfoNV *g) {
     struct device *d = find_device(cmd);
-    pthread_rwlock_rdlock(&track);
+    track_read();
     struct layout *l = NULL;
     for (unsigned k = 0; k < 256 && !l; k++) if (layouts[k].handle == g->indirectCommandsLayout) l = &layouts[k];
     struct buf *b = l && l->simple && !g->sequencesCountBuffer && !g->sequencesIndexBuffer ? FIND(bufs, g->pStreams[0].buffer, 0) : NULL;
     struct mem *m = b && b->memory ? FIND(mems, b->memory, 0) : NULL;
     if (!m || !m->map) {
         static _Atomic int warned;
-        pthread_rwlock_unlock(&track);
+        track_read_end();
         if (!atomic_exchange(&warned, 1)) LOG("indirect draw left to the driver");
         d->CmdExecuteGeneratedCommandsNV(cmd, pre, g);
         return;
     }
     const char *p = m->map + b->offset + g->pStreams[0].offset;
     for (uint32_t i = 0; i < g->sequencesCount; i++, p += l->stride) {
-        VkBindIndexBufferIndirectCommandNV x; VkDrawIndexedIndirectCommand draw; struct buf ib; uint32_t t = 0;
+        VkBindIndexBufferIndirectCommandNV x; VkDrawIndexedIndirectCommand draw; struct span ib; uint32_t t = 0;
         memcpy(&x, p + l->index_offset, sizeof x); memcpy(&draw, p + l->draw_offset, sizeof draw);
         while (t < l->type_count && l->values[t] != x.indexType) t++;
         if (!draw.indexCount || !draw.instanceCount || t == l->type_count) continue;
@@ -592,10 +625,10 @@ static VKAPI_ATTR void VKAPI_CALL ExecuteGenerated(VkCommandBuffer cmd, VkBool32
             unsigned n = atomic_fetch_add(&lost, 1); if (n < 5) LOG("index buffer %lx not found", x.bufferAddress);
             continue;
         }
-        d->CmdBindIndexBuffer(cmd, ib.handle, x.bufferAddress - ib.address, l->types[t]);
+        d->CmdBindIndexBuffer(cmd, ib.handle, x.bufferAddress - ib.from, l->types[t]);
         d->CmdDrawIndexed(cmd, draw.indexCount, draw.instanceCount, draw.firstIndex, draw.vertexOffset, draw.firstInstance);
     }
-    pthread_rwlock_unlock(&track);
+    track_read_end();
 }
 
 // 多线程编译着色器时驱动会短暂返回显存不足（BAR1 只有 256 MiB），vkd3d 不重试，游戏随即空指针崩溃。

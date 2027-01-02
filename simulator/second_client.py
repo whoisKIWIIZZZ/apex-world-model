@@ -452,7 +452,7 @@ def desktop_session(pid: int) -> int:
     return number.value
 
 
-def relaunch_on_desktop(slot: Slot, name: str, options: str, early: bool) -> None:
+def relaunch_on_desktop(slot: Slot, name: str, options: str, early: bool, video: str = "") -> None:
     """SSH 终端没有显示器，游戏在其中会崩溃；经计划任务转到登录用户的桌面。"""
     slot.logs.mkdir(parents=True, exist_ok=True)
     slot.stop.unlink(missing_ok=True)
@@ -462,7 +462,7 @@ def relaunch_on_desktop(slot: Slot, name: str, options: str, early: bool) -> Non
     command = subprocess.list2cmdline(
         [
             sys.executable, "-B", "-u", "-X", "utf8", os.path.abspath(__file__),
-            "join", *slot.arguments(), "--name", name, f"--options={options}", *(["--early"] if early else []),
+            "join", *slot.arguments(), "--name", name, f"--options={options}", f"--video={video}", *(["--early"] if early else []),
         ]
     )  # fmt: skip
     script = slot.work / f"{task}.cmd"
@@ -550,6 +550,21 @@ def inherit_profile(layout, source: Path, target: Path, uid: int) -> list[str]:
     return copied
 
 
+def adjust_video(path: Path, changes: str) -> None:
+    """改附加客户端自己的画质配置；changes 形如 mat_picmip=4,stream_memory=300000。"""
+    text = path.read_text("utf-8")
+    for item in filter(None, changes.split(",")):
+        name, _, value = item.partition("=")
+        if not re.fullmatch(r"\w+", name) or not re.fullmatch(r"[\d.]+", value):
+            raise ValueError(f"画质设置格式不对：{item!r}")
+        line = f'"setting.{name}"\t\t"{value}"'
+        text, n = re.subn(rf'"setting\.{name}"\s+"[^"]*"', line, text)
+        if not n:
+            end = text.rindex("}")
+            text = f"{text[:end]}\t{line}\n{text[end:]}"
+    path.write_text(text, "utf-8", newline="")
+
+
 def server_ready() -> bool:
     """服务端已载入地图、能执行脚本。"""
     with contextlib.suppress(Exception):
@@ -558,14 +573,14 @@ def server_ready() -> bool:
     return False
 
 
-def join(slot: Slot, name: str, options: list[str], early: bool = False) -> None:
+def join(slot: Slot, name: str, options: list[str], early: bool = False, video: str = "") -> None:
     """early：大逃杀用。与第一个客户端同时启动，服务端一就绪就连接，赶在人机占满名额之前。"""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):
         raise ValueError("名字只能用字母、数字、下划线和连字符")
     first, source = first_session(slot, early)
     native = json.loads((first / "client-native.json").read_text("utf-8-sig"))
     if desktop_session(os.getpid()) != desktop_session(int(native["pid"])):
-        return relaunch_on_desktop(slot, name, " ".join(options), early)
+        return relaunch_on_desktop(slot, name, " ".join(options), early, video)
     slot.stop.unlink(missing_ok=True)
     layout = slot.configure()
     import psutil
@@ -586,6 +601,8 @@ def join(slot: Slot, name: str, options: list[str], early: bool = False) -> None
         slot.state / "profile",
         slot.uid,
     )
+    if video:
+        adjust_video(slot.state / "profile/local/videoconfig.txt", video)
     print(f"已继承主客户端的 {len(copied)} 个设置文件", flush=True)
 
     from coordinator import RuntimeObserver, atomic_json, atomic_native_state
@@ -732,6 +749,7 @@ def main() -> None:
     parser.add_argument("--index", type=int, default=2)
     parser.add_argument("--name")
     parser.add_argument("--options", default=OPTIONS)
+    parser.add_argument("--video", default="", help="只改这个客户端的画质，如 mat_picmip=4,stream_memory=300000")
     parser.add_argument("--early", action="store_true", help="大逃杀：不等第一个客户端进局")
     if len(sys.argv) > 1 and sys.argv[1] == "script":
         # 辅助脚本自己的参数原样传递。
@@ -749,7 +767,7 @@ def main() -> None:
     elif rest:
         parser.error("未知参数：" + " ".join(rest))
     else:
-        join(slot, name, a.options.split(), a.early)
+        join(slot, name, a.options.split(), a.early, a.video)
 
 
 if __name__ == "__main__":
