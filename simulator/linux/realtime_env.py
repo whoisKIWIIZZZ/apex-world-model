@@ -18,11 +18,12 @@ from sound import RATE, Recorder
 
 # 自己的位置由客户端预测，比服务端记录早约一个时钟。
 AHEAD = 0.05
-PERIOD = 1 / 60
+HZ = int(os.environ.get("R5C_HZ", 60))  # 每秒决策次数；按帧数写的时长都随它换算
+PERIOD = 1 / HZ
 # 大转身的可选角度（度，右为正），0 表示精细瞄准。
 # 前 SEEK_MOVE 帧转完，余下几帧停住，等画面稳定后再决定下一次。
-SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 24, 30
-PRESS = 12  # 拾取、换弹键每 12 帧点按一次
+SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 24 * HZ // 60, 30 * HZ // 60
+PRESS = 12 * HZ // 60  # 60 Hz 时 拾取、换弹键每 12 帧点按一次
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
 # 准星平滑：每次选的转动不在一帧内发完，而是按指数衰减摊到之后几帧，总角度不变。

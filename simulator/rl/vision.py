@@ -196,9 +196,10 @@ class Encoder:
 
     @torch.no_grad()  # inference_mode 下捕获的图会妨碍之后再捕获别的图
     def encode_pair(self, images):
-        """两名玩家的画面一次编码，结果留在显存，下次调用会被覆盖。"""
-        if self.pair is None:
-            shape = (2, *self.rgb.shape)
+        """几名玩家的画面一次编码，结果留在显存，下次调用会被覆盖。人数固定时最快。"""
+        count = len(images)
+        if self.pair is None or len(self.pair) != count:
+            shape = (count, *self.rgb.shape)
             self.pair = torch.empty(shape, device="cuda", dtype=torch.uint8)
             self.host = torch.empty(shape, dtype=torch.uint8).pin_memory()
 
@@ -206,7 +207,7 @@ class Encoder:
                 x = ((self.pair - self.mean) * self.scale).to(torch.bfloat16)
                 tokens = self.net.forward_features(x.permute(0, 3, 1, 2))
                 return tokens[:, self.net.num_prefix_tokens :].reshape(
-                    2, *GRID
+                    count, *GRID
                 )
 
             for _ in range(3):

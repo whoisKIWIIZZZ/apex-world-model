@@ -68,8 +68,8 @@ p.SetActiveWeaponBySlot(eActiveInventorySlot.mainHand,WEAPON_INVENTORY_SLOT_PRIM
 
 class Squads:
     def __init__(self, query, names):
-        """names 按客户端编号排列，前三个是甲队。"""
-        self.query, self.names = query, names
+        """names 前一半是甲队，后一半是乙队。"""
+        self.query, self.names, self.size = query, names, len(names) // 2
         self.rng = random.Random(7)
 
     def run(self, body):
@@ -80,9 +80,9 @@ class Squads:
         """以两名队长现有的队伍号分队，全部放进一号的空间，装上伤害回调。"""
         body = f'entity a=e["{self.names[0]}"];'
         for i, n in enumerate(self.names):
-            lead = self.names[i // TEAM * TEAM]
+            lead = self.names[i // self.size * self.size]
             body += f'if (true) {{ entity p=e["{n}"]; '
-            if i == TEAM:  # 乙队队长需要一个没人用的队伍号
+            if i == self.size:  # 乙队队长需要一个没人用的队伍号
                 body += (
                     "if (p.GetTeam()==a.GetTeam()) { for (int t=2;t<20;t++) "
                     "if (GetPlayerArrayOfTeam(t).len()==0) { SetTeam(p,t); break; }; }; "
@@ -98,13 +98,31 @@ class Squads:
             body += HOOK + "rows.append([p.GetPlayerName(),p.GetTeam(),p.DoesShareRealms(a)]); };"
         return self.run(body)
 
-    def reset(self, swap):
+    def sideline(self, others):
+        """不上场的客户端去大厅站着，伤害无效。"""
+        x, y, z = BENCH
+        self.run("".join(
+            f'if (true) {{ entity p=e["{n}"]; {HOOK} table m=expect table(p.s.r5cSquad); m.out=true; '
+            f"p.SetOrigin(<{x + 60},{y + 60 * i},{z}>); }};" for i, n in enumerate(others)
+        ))  # fmt: skip
+
+    def face_off(self):
+        """标定鼠标延迟前站到互不遮挡的位置。"""
+        self.run("".join(
+            f'e["{n}"].SetOrigin(<{WEST[0] + 80 * i},{ROWS[i % 2]},{FLOOR}>); e["{n}"].SnapEyeAngles(<4,0,0>);'
+            for i, n in enumerate(self.names)
+        ))  # fmt: skip
+
+    def reset(self, swap, gap=480.0, turn=0.0):
+        """gap：两队相距多远；turn：出生朝向最多偏离多少度。"""
         body = ""
         for i, n in enumerate(self.names):
-            side = i // TEAM
+            side = i // self.size
             x, yaw = (WEST, EAST)[side ^ swap]
-            x += self.rng.uniform(-30, 30)
-            y = ROWS[i % TEAM] + self.rng.uniform(-15, 15)
+            x = (WEST[0] + EAST[0]) / 2 + (x - (WEST[0] + EAST[0]) / 2) * gap / (EAST[0] - WEST[0])
+            x += self.rng.uniform(-20, 20)
+            y = ROWS[i % self.size] + self.rng.uniform(-15, 15)
+            yaw += self.rng.uniform(-turn, turn)
             code = ARM
             for a, b in (
                 ("X,Y,FLOOR", f"{x:.1f},{y:.1f},{FLOOR}"), ("YAW", f"{yaw:.1f}"), ("SIDE", str(side)),
@@ -116,19 +134,20 @@ class Squads:
         self.run(body)
 
     def read(self):
-        """每人一行；see 是此刻看得见的对手下标。"""
+        """每人一行；see、near 是此刻看得见的对手、队友的下标。"""
         names = json.dumps(self.names, ensure_ascii=False)
         return self.run(
             f"array<string> ns={names}; for (int i=0;i<ns.len();i++) {{ entity p=e[ns[i]]; "
-            "table m=expect table(p.s.r5cSquad); array see; "
+            "table m=expect table(p.s.r5cSquad); array see; array near; "
             "for (int j=0;j<ns.len();j++) { entity f=e[ns[j]]; table o=expect table(f.s.r5cSquad); "
-            "if (expect int(o.team)==expect int(m.team) || expect bool(o.out) || expect bool(m.out)) continue; "
+            "if (i==j || expect bool(o.out) || expect bool(m.out)) continue; "
             "TraceResults t=TraceLine(p.EyePosition(),f.EyePosition()-<0,0,15>,[p,f],"
-            "TRACE_MASK_SHOT,TRACE_COLLISION_GROUP_NONE); if (t.fraction>0.99) see.append(j); }; "
+            "TRACE_MASK_SHOT,TRACE_COLLISION_GROUP_NONE); if (t.fraction>0.99) { "
+            "if (expect int(o.team)==expect int(m.team)) near.append(j); else see.append(j); }; }; "
             "entity w=p.GetActiveWeapon(eActiveInventorySlot.mainHand); "
             "rows.append({time=Time(),pos=p.GetOrigin(),eye=p.EyePosition(),angles=p.EyeAngles(),"
-            "left=p.GetHealth()+p.GetShieldHealth(),out=m.out,team=m.team,dealt=m.dealt,downs=m.downs,"
-            "see=see,clip=IsValid(w)?w.GetWeaponPrimaryClipCount():-1}); };"
+            "left=p.GetHealth()+p.GetShieldHealth(),out=m.out,team=m.team,dealt=m.dealt,taken=m.taken,downs=m.downs,"
+            "see=see,near=near,clip=IsValid(w)?w.GetWeaponPrimaryClipCount():-1}); };"
         )
 
     def bench(self, who):

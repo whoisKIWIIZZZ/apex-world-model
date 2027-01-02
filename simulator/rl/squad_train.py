@@ -1,0 +1,257 @@
+"""小队自博弈（2v2、3v3），默认 30 Hz。所有人共用一份策略，各看自己的画面、听自己的声音。
+
+在双人训练器上改动三处：
+- 监督里“看得见的目标”只算敌人。队友在画面里而没有敌人时，正确答案是“没看见”，由此学会分清敌我；
+  画面里有几个敌人时，准星对离画面中心最近的那个。
+- 价值由单独的网络按全局状态给出（squad_task.overview），只在训练时使用。
+- 奖励以全队为主。对手混用自己、过去的存档和脚本。
+"""
+
+import copy
+import json
+import math
+import os
+import time
+from collections import Counter, deque
+from pathlib import Path
+
+import duel_realtime as base
+import numpy as np
+import torch
+from duel_realtime import (
+    ACTED, BACK, BANDS, CAPACITY, GAMMA, HEARD, LAMBDA, RUN, SEEK, SHAKE, TOTAL, TURNS, Encoder, Fast, Memory, draw, masks,
+)  # fmt: skip
+from realtime_env import HZ, SEEK_HOLD
+from squad_env import IDLE, connect
+from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, side, winner
+from torch import nn
+from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
+
+EACH = int(os.environ.get("R5C_EACH", 2))
+COUNT = 2 * EACH
+GAP = (300.0, 480.0)
+TURN = float(os.environ.get("R5C_SPREAD", 30))  # 出生朝向最多偏多少度
+PAST, SCRIPT = 0.2, 0.15  # 对手是过去的存档、脚本的回合比例
+LONGEST = round(DEADLINE * HZ * COUNT) + 2 * COUNT
+BATCH = 4500
+KEEP_EVERY = 10  # 每这么多次更新存一份到对手池
+
+
+class SquadTrainer(base.Trainer):
+    def __init__(self, env, encoder):
+        super().__init__(env, encoder)
+        self.judge = nn.Sequential(nn.Linear(OVERVIEW, 128), nn.Tanh(), nn.Linear(128, 128), nn.Tanh(), nn.Linear(128, 1)).cuda()
+        if (saved := os.environ.get("R5C_JUDGE")) and Path(saved).exists():
+            self.judge.load_state_dict(torch.load(saved, weights_only=True))
+        rate = float(os.environ.get("R5C_LR", 1e-4))
+        # 识别部分只由监督训练，可以学得快；策略部分慢慢来。
+        sees = [*self.agent.eyes.localizer.parameters(), *self.agent.sight.parameters()]
+        rest = [p for p in self.agent.parameters() if not any(p is q for q in sees)]
+        self.optimizer = torch.optim.Adam([
+            dict(params=rest, lr=rate), dict(params=sees, lr=1e-3), dict(params=list(self.judge.parameters()), lr=5e-4),
+        ], eps=1e-5)  # fmt: skip
+        self.replay, self.drills = deque(maxlen=14), 200
+        self.states = torch.zeros((CAPACITY, OVERVIEW), device="cuda")
+        self.past = copy.deepcopy(self.initial)
+        self.agent.strict = self.past.strict = True  # 起点模型保持原样，作对照
+        self.pool = [copy.deepcopy(self.initial.state_dict())]
+        self.everyone = Fast(self.agent, COUNT)
+        self.team = {"new": Fast(self.agent, EACH), "first": Fast(self.initial, EACH), "past": Fast(self.past, EACH)}
+        self.tally = {k: deque(maxlen=40) for k in ("first", "past", "script")}
+        self.drilling, self.versus = False, 0.0
+
+    def assess(self, old, now):
+        heads, _ = super().assess(old, now)
+        return heads, self.judge(self.states[now])[:, 0]
+
+    def infer(self, kind, mine, old, at):
+        """mine 为用当前策略的那一队；kind 是另一队的来历。"""
+        get = lambda a, b: (self.bank[old + a : old + b], self.bank[at + a : at + b], self.sounds[at + a : at + b], self.zooms[at + a : at + b], self.memories[at + a : at + b])
+        if kind in ("self", "script"):
+            return self.everyone(*get(0, COUNT))
+        # 各 Fast 的输出缓冲是独立的，可以先后运行再拼接。
+        return torch.cat([self.team["new" if s == mine else kind](*get(s * EACH, (s + 1) * EACH)) for s in (0, 1)])
+
+    @torch.no_grad()
+    def play(self, kind="self", first=0):
+        """打一回合，画面特征写入 bank[first:]。返回可用于训练的轨迹和统计。"""
+        env, n = self.env, COUNT
+        mine = self.round % 2
+        learn = [i for i in range(n) if kind == "self" or side(i, n) == mine]
+        gap = float(self.rng.uniform(*GAP))
+        env.reset(gap, TURN)
+        minds = [Memory() for _ in range(n)]
+        seen, used, k = [False] * n, 1, 0
+        held = np.zeros((n, 6), int)
+        heard = np.zeros((n, HEARD, 2 * BANDS), np.float32)
+        tracks = [dict(now=[], old=[], act=[], mask=[], logp=[], reward=[], note=[]) for _ in range(n)]
+        loop, age, last, stale = [], [], time.monotonic(), 0
+        neutral = np.array(IDLE)
+        while first + n * (k + 1) <= CAPACITY:
+            images, stamps, views, zooms, _, repeated = env.observe()
+            sounds = env.listen()
+            heard = np.concatenate((heard[:, sounds.shape[1] :], sounds), 1)
+            stale += sum(repeated)
+            done = env.over.is_set()
+            fresh = env.history[used - 1 :]
+            used += len(fresh) - 1
+            rows = fresh[-1][1]
+            if k:
+                gained = np.zeros(n)
+                for (_, a), (_, b) in zip(fresh, fresh[1:]):
+                    gained += outcome(a, b, seen)
+                for t, g, alive in zip(tracks, gained, living):  # 出局后的收益不再计入
+                    if alive:
+                        t["reward"].append(float(g))
+            if done:
+                break
+            living = [not r["out"] for r in rows]
+            at, old = first + n * k, first + n * max(0, k - BACK)
+            self.bank[at : at + n].copy_(self.encoder.encode_pair(images))
+            self.sounds[at : at + n] = torch.from_numpy(heard).cuda()
+            self.zooms[at : at + n] = torch.tensor(zooms, device="cuda", dtype=torch.float32)
+            yaws = [view[1] - aim[1] for view, aim in zip(views, zooms)]
+            self.memories[at : at + n] = torch.tensor([m.recall(y) for m, y in zip(minds, yaws)], device="cuda", dtype=torch.float32)
+            out = self.infer(kind, mine, old, at).float().cpu().numpy().astype(np.float64)
+            out, (_, sight, yaw, stage) = out[:, :-4], out[:, -4:].T
+            sees = sight > 0.5
+            allowed = np.array([m.allowed(s) for m, s in zip(minds, sees)])
+            self.allowed[at : at + n] = torch.from_numpy(allowed).cuda()
+            out[:, -len(SEEK) :][~allowed] = -1e9
+            acts, logps = draw(self.rng, out)
+            mask = np.array(masks(k))
+            held = np.where(mask, acts, held)
+            held[sees, 5] = 0
+            sent = np.where(np.array(living)[:, None], held, neutral)
+            env.act(sent.tolist(), k, stage == 2)
+            if kind == "script":
+                env.script([i for i in range(n) if i not in learn])
+            for i, mind in enumerate(minds):
+                mind.note(sees[i], views[i][1], yaw[i], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
+            now = time.monotonic()
+            loop.append((now - last) * 1000)
+            age.append((now - min(stamps)) * 1000)
+            last = now
+            for i, t in enumerate(tracks):
+                if not living[i]:
+                    continue
+                t["now"].append(at + i)
+                t["old"].append(old + i)
+                t["act"].append(held[i].copy())
+                heads = mask & np.array((True, held[i, 5] == 0, True, True, True, True))
+                t["mask"].append(heads)
+                t["logp"].append(float((logps[i] * heads).sum()))
+                t["note"].append((stamps[i], views[i], zooms[i][0], bool(sees[i])))
+            k += 1
+        env.finish()
+        history, times = env.history, [h[0] for h in env.history]
+        final, closing = history[-1][1], ending(history[-1][1])
+        for t, r, alive in zip(tracks, closing, living):
+            if len(t["reward"]) < len(t["now"]):
+                t["reward"].append(0.0)
+            t["reward"][-1] += r
+        confused = self.judge_round(tracks, history, times)
+        self.round += 1
+        best = winner(final)
+        if kind != "self":
+            dealt = [sum(r["dealt"] for r in final[s * EACH : (s + 1) * EACH]) for s in (0, 1)]
+            self.tally[kind].append((None if best is None else int(best == mine), dealt[mine], dealt[1 - mine]))
+        pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:] or [0], [50, 95])]
+        metrics = dict(
+            round=self.round, kind=kind, mine=mine, winner=best, left=left(final), seconds=round(final[0]["time"] - env.start, 1), frames=k,
+            gap=round(gap), dealt=[round(r["dealt"]) for r in final], downs=[r["downs"] for r in final],
+            faced=round(float(np.mean([s is True for s in seen])), 2), confused=confused,
+            visible=round(float(np.mean([bool(r["see"]) for _, h in history for r in h if not r["out"]])), 2),
+            ads=round(float(np.mean([a[4] for t in tracks for a in t["act"]])), 2),
+            returns=[round(sum(t["reward"]), 1) for t in tracks], flips=round(float(np.mean([t["flips"] for t in tracks])), 1),
+            loop_ms=pct(loop), photon_to_action_ms=pct(age), stale=round(stale / (n * k), 2),
+        )  # fmt: skip
+        with (RUN / "rounds.jsonl").open("a") as f:
+            f.write(json.dumps(dict(metrics=metrics, history=history)) + "\n")
+        return [tracks[i] for i in learn if tracks[i]["now"]], metrics
+
+    def judge_round(self, tracks, history, times):
+        """回合后补上监督、全局状态和价值。返回 [只有队友在画面里时误认成敌人的比例, 敌人在时漏看的比例]。"""
+        alone, missed = [], []
+        for i, t in enumerate(tracks):
+            act = np.array(t["act"]).reshape(-1, 6)
+            turn = np.stack([np.array(TURNS[h])[act[:, h + 1]] for h in (0, 1)], 1)
+            turn[act[:, 5] > 0, 0] = 0
+            t["reward"] = list(np.array(t["reward"]) - SHAKE * np.abs(np.diff(turn, axis=0, prepend=turn[:1])).sum(1))
+            way = np.sign(turn[:, 0])
+            t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
+            t["label"], t["bearing"], t["goods"], views = [], [], [], []
+            for stamp, view, zoom, saw in t.pop("note"):
+                best, mates, toward = aims(history, times, stamp, i, view, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom), SCALE)
+                t["label"].append(best)
+                t["bearing"].append(toward)
+                rows = moment(history, times, stamp)
+                t["goods"].append((0.0, 0.0, 0.0, 2, 0.0, 2 + (rows[i]["clip"] > 0)))
+                views.append(overview(rows, i, self.env.start))
+                if best[2]:
+                    missed.append(not saw)
+                elif mates:
+                    alone.append(saw)
+            if views:
+                states = torch.tensor(views, device="cuda", dtype=torch.float32)
+                self.states[torch.tensor(t["now"], device="cuda")] = states
+                t["value"] = self.judge(states)[:, 0].tolist()
+        return [round(float(np.mean(x)), 2) if len(x) >= 10 else None for x in (alone, missed)]
+
+    def update(self, tracks):
+        row = super().update(tracks)
+        row["stage"] = f"{EACH}v{EACH}"
+        for name in ("turn", "level", "stash", "items"):
+            row.pop(name)
+        torch.save(self.judge.state_dict(), RUN / "judge.pt")
+        if self.updates % KEEP_EVERY == 0:
+            self.pool = [*self.pool, {k: v.clone() for k, v in self.agent.state_dict().items()}][-8:]
+            torch.save(self.agent.state_dict(), RUN / f"step{self.steps}.pt")
+        for name, games in self.tally.items():
+            if games:
+                wins = Counter(g[0] for g in games)
+                row[f"vs_{name}"] = f"{wins[1]}胜{wins[0]}负{wins[None]}平 伤害{np.mean([g[1] for g in games]):.0f}比{np.mean([g[2] for g in games]):.0f}"
+        return row
+
+    def choose(self):
+        x = self.rng.random()
+        if x < SCRIPT:
+            return "script"
+        if x < SCRIPT + PAST:
+            self.past.load_state_dict(self.pool[self.rng.integers(len(self.pool))])
+            return "past"
+        return "self"
+
+    def fit(self):
+        # 更新前先各测几回合，作为起点。
+        opening = ["first", "script"] * 2
+        while self.steps < TOTAL:
+            tracks, frames = [], 0
+            while frames < BATCH and frames + LONGEST < CAPACITY:
+                kind = opening.pop() if opening else "first" if self.round % 12 == 0 else self.choose()
+                got, metrics = self.play(kind, frames)
+                tracks += got
+                frames += COUNT * metrics["frames"]
+                self.steps += sum(len(t["now"]) for t in got)
+                print("round", json.dumps(metrics), flush=True)
+            began = time.monotonic()
+            row = self.update(tracks)
+            row["update_s"] = round(time.monotonic() - began, 1)
+            with (RUN / "updates.jsonl").open("a") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            print(f"[jb] progress {self.steps}/{TOTAL} {row}", flush=True)
+
+
+def main():
+    os.umask(0o077)
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    print("CUDA", torch.cuda.get_device_name(0), "run", RUN, f"{EACH}v{EACH} {HZ} Hz", flush=True)
+    encoder = Encoder()
+    encoder.encode_pair([np.zeros((HEIGHT, WIDTH, 3), np.uint8)] * COUNT)
+    RUN.mkdir(parents=True)
+    SquadTrainer(connect((WIDTH, HEIGHT), EACH), encoder).fit()
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,7 @@
 
 import math
 
-from realtime_env import SEEK
+from realtime_env import HZ, SEEK
 
 LAP, REST = 360.0, 60.0  # 跟丢后最多转多少度；转满后每秒恢复多少度，恢复一半可再找
 
@@ -39,13 +39,13 @@ class Memory:
             self.world, self.age, self.start = view - error, 0.0, yaw
             self.spent, self.way, self.resting = 0.0, 0, False
         else:
-            self.age += 1 / 60
+            self.age += 1 / HZ
         if seek:
             self.side = math.copysign(1.0, seek)
             self.way = int(self.side)
             self.spent += abs(seek)
             self.resting = self.spent >= LAP
         elif self.resting:
-            self.spent -= REST / 60
+            self.spent -= REST / HZ
             if self.spent <= LAP / 2:
                 self.spent, self.way, self.resting = 0.0, 0, False

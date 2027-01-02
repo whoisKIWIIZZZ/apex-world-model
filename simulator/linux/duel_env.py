@@ -37,7 +37,7 @@ COUNT_DEGREES = 0.0748
 ZOOM_TIME, ZOOM_TURN = 0.25, 0.0553 / 0.0748
 LIT = 0.35  # 开局后多久清除高亮；加上约 0.17 秒的消失时间，共约 0.5 秒
 CHECK_EVERY = 40
-MAX_LATENCY = 0.05  # 实测多为 8–26 ms，超过 50 ms 视为误测
+MAX_LATENCY = float(os.environ.get("R5C_MAX_LATENCY", 0.05))  # 实测多为 8–26 ms，更大多半是误测；显卡占满时真会到 60 ms
 
 
 class Hands(threading.Thread):
@@ -203,7 +203,7 @@ class LocalDuel:
         time.sleep(0.6)
         for hand in self.hands:
             hand.anchor((0.0, 0.0))
-        frames = [[], []]
+        frames = [[] for _ in self.clients]
         stop = time.monotonic() + seconds
 
         def grab(i):

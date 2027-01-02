@@ -26,7 +26,7 @@ from duel_task import STEADY, ACTIONS, ending, facing, goods, label, looted, out
 from vision import DEGREES, ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Encoder, MotionGrid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
-from realtime_env import BANDS, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
+from realtime_env import BANDS, HZ, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
 from duel_scene import HEALTH, SHIELD, SITES  # noqa: E402
 from seek import Memory  # noqa: E402
 from lessons import LESSONS, Course, score  # noqa: E402
@@ -37,9 +37,9 @@ ACTED = [*(len(h) for h in ACTIONS), 2]  # 最后一个：是否开镜
 HEADS = [*ACTED, len(SEEK)]  # 大转身由单独的网络给出
 MEMORY = 5
 DRILL_SHARE = 0.25  # 进入蓝箱阶段后仍保留的转身练习比例
-MOVE_HOLD, KEY_HOLD, AIM_HOLD = 18, 3, 12
+MOVE_HOLD, KEY_HOLD, AIM_HOLD = 18 * HZ // 60, -(-3 * HZ // 60), 12 * HZ // 60
 HEARD = 30  # 听最近 30 步（0.5 秒）
-BACK = 3  # 运动特征与 3 帧（50 ms）前的画面比较
+BACK = -(-3 * HZ // 60)  # 60 Hz 时 运动特征与 3 帧（50 ms）前的画面比较
 CAPACITY = 7000  # 一批最多保存的画面数，约 14 GB 显存
 BATCH_FRAMES = 4000
 # 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
@@ -119,6 +119,8 @@ class Items(nn.Module):
 
 
 class Agent(nn.Module):
+    strict = False  # 开火和瞄准都只听“峰值处是不是敌人”的判断；多人局用，见 squad_train.py
+
     def __init__(self):
         super().__init__()
         space = gym.spaces.Box(-np.inf, np.inf, (2, *GRID), np.float32)
@@ -184,8 +186,15 @@ class Agent(nn.Module):
         with torch.no_grad():
             sight, yaw = self.look(pairs[:, 1], zoom)
             # 扳机网络的“开火”类已经训练过，与新的可见判断取大者。
-            sight = torch.maximum(sight.sigmoid(), eyes[:, -3:-2].exp())
             grid = pairs[:, 1]
+            if self.strict:
+                sight = sight.sigmoid()
+                head = self.eyes.localizer
+                right, down, _ = head.refine(head.heatmap(grid).flatten(1), FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom))
+                fire = torch.cat((1 - sight, sight), 1).clamp(min=0.0025).log()
+                eyes = torch.cat((eyes[:, :-GUIDANCE], head.steer(right, down, sight, zoom, aim[:, 1:]), fire, eyes[:, -2:]), 1)
+            else:
+                sight = torch.maximum(sight.sigmoid(), eyes[:, -3:-2].exp())
             hud = self.items.status(grid).argmax(1)
             stage = hud.clamp(max=2)
             lacking = (stage < 2)[:, None]
@@ -310,7 +319,7 @@ class Trainer:
         self.both = Fast(self.agent, 2)
         self.single = [Fast(self.agent, 1), Fast(self.initial, 1)]
         self.rng = np.random.default_rng(42)
-        self.replay = deque(maxlen=6)
+        self.replay, self.drills = deque(maxlen=6), 60  # 识别部分的回放批数、每次更新练多少步
         self.round = self.steps = self.evals = self.updates = 0
         self.scores = deque(maxlen=20)
         # 出生点难度：0 空地相对，1 箱子两端；评估始终用 1。
@@ -558,6 +567,10 @@ class Trainer:
         miss = (self.agent.items.centers[heat.argmax(1)] - truth[rows, :2]).norm(dim=1).median().item()
         return [*scores, math.degrees(math.atan(miss / FOCAL))]
 
+    def assess(self, old, now):
+        """一批画面的动作分布和价值；多人版用全局状态另算价值。"""
+        return self.agent(torch.stack((self.bank[old], self.bank[now]), 1), self.sounds[now], self.zooms[now], self.memories[now], self.allowed[now])
+
     def update(self, tracks):
         join = lambda key, kind: torch.as_tensor(np.concatenate([np.asarray(t[key]) for t in tracks]), dtype=kind, device="cuda")
         now, old = join("now", torch.long), join("old", torch.long)
@@ -589,7 +602,7 @@ class Trainer:
         kls, size = [], 512
         for _ in range(4):
             for ids in torch.randperm(len(now), device="cuda").split(size):
-                heads, value = self.agent(torch.stack((self.bank[old[ids]], self.bank[now[ids]]), 1), self.sounds[now[ids]], self.zooms[now[ids]], self.memories[now[ids]], self.allowed[now[ids]])
+                heads, value = self.assess(old[ids], now[ids])
                 m = mask[ids]
                 new = sum(h.log_prob(act[ids, j]) * m[:, j] for j, h in enumerate(heads))
                 entropy = sum(ENTROPY[j] * (h.entropy() * m[:, j]).mean() for j, h in enumerate(heads))
@@ -607,7 +620,7 @@ class Trainer:
         keep = torch.randperm(len(now), device="cuda")[: len(now) // 8]
         self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep]))
         head, items, aux = self.agent.eyes.localizer, self.agent.items, []
-        for j in range(60):
+        for j in range(self.drills):
             frames, truth, sound, toward, aims, memory, turn, ware = self.replay[-1 - j % len(self.replay)]
             ids = torch.randint(len(frames), (128,), device="cuda")
             loss = head.loss(frames[ids].float(), truth[ids])
@@ -623,7 +636,10 @@ class Trainer:
             seek = self.agent.seek(torch.cat((heard, where.detach(), memory[ids], spotted, nn.functional.one_hot(stage, 3).float()), 1))
             loss = loss + items.loss(frames[ids].float(), ware[ids])
             loss = loss + nn.functional.mse_loss(where, toward[ids])
-            loss = loss + nn.functional.binary_cross_entropy_with_logits(sight[:, 0], (truth[ids, 2] > 0).float())
+            shown = (truth[ids, 2] > 0).float()
+            # 多人局里九成画面都有敌人，按出现次数平衡，否则学不会“这是队友”。
+            weight = torch.where(shown > 0, 0.5 / shown.mean().clamp(0.02, 1), 0.5 / (1 - shown.mean()).clamp(0.02, 1)) if self.agent.strict else None
+            loss = loss + nn.functional.binary_cross_entropy_with_logits(sight[:, 0], shown, weight)
             loss = loss + nn.functional.cross_entropy(seek, turn[ids])
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
