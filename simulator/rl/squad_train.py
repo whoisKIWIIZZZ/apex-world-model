@@ -121,7 +121,8 @@ class SquadTrainer(base.Trainer):
         seen, used, k = [False] * n, 1, 0
         held = np.zeros((n, 6), int)
         heard = np.zeros((n, HEARD, 2 * BANDS), np.float32)
-        tracks = [dict(now=[], old=[], act=[], mask=[], logp=[], reward=[], note=[]) for _ in range(n)]
+        swing = False  # 这一帧是否由程序新选了走位
+        tracks = [dict(teach=[], now=[], old=[], act=[], mask=[], logp=[], reward=[], note=[]) for _ in range(n)]
         loop, age, last, stale, parts = [], [], time.monotonic(), 0, []
         neutral = np.array(IDLE)
         while first + n * (k + 1) <= CAPACITY:
@@ -169,6 +170,7 @@ class SquadTrainer(base.Trainer):
             elif self.sway:
                 if mask[0]:
                     held[:, 0] = [self.swing(x) for x in held[:, 0]] if k else self.rng.choice(SWAY[:2], n)
+                swing = bool(mask[0])
                 mask[0] = False
             held[sees, 5] = 0
             held[self.hip, 4] = 0
@@ -191,6 +193,7 @@ class SquadTrainer(base.Trainer):
                 t["now"].append(at + i)
                 t["old"].append(old + i)
                 t["act"].append(held[i].copy())
+                t["teach"].append(int(held[i, 0]) if swing and sees[i] else -1)  # 看得见对手时跟着程序学走位
                 heads = mask & np.array((True, held[i, 5] == 0, True, not busy[i], not busy[i] and not self.hip[i], True))
                 t["mask"].append(heads)
                 t["logp"].append(float((logps[i] * heads).sum()))

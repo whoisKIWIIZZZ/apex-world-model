@@ -47,6 +47,7 @@ CAPACITY = int(os.environ.get("R5C_CAPACITY", 7000))  # 一批最多保存的画
 BATCH_FRAMES = 4000
 # 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
 RIVAL = os.environ.get("R5C_RIVAL") == "1"  # 对手是真人：只用策略一方（下标 0）的轨迹训练
+TEACH = float(os.environ.get("R5C_TEACH", 0.5))  # 模仿程序走位的权重
 SHAKE = float(os.environ.get("R5C_SHAKE", 0.006))
 ENTROPY = (float(os.environ.get("R5C_MOVE_ENTROPY", 0.008)), 0.002, 0.002, 0.008, 0.008, 0.008)
 TURNS = [[c * DEGREES for c in h] for h in ACTIONS[1:3]]
@@ -678,6 +679,7 @@ class Trainer:
             with torch.no_grad():
                 guess = self.agent.ears.where(self.agent.ears(self.sounds[now[hidden]]))[:, 0]
             side = round((guess.sign() == bearing[hidden, 0].sign()).float().mean().item(), 2)
+        teach = join("teach", torch.long) if "teach" in tracks[0] else torch.full((len(now),), -1, device="cuda")
         kls, size = [], 512
         for _ in range(4):
             for ids in torch.randperm(len(now), device="cuda").split(size):
@@ -688,6 +690,9 @@ class Trainer:
                 ratio = (new - logp[ids]).exp()
                 gain = torch.min(ratio * adv[ids], ratio.clamp(0.8, 1.2) * adv[ids]).mean()
                 loss = -gain + 0.5 * nn.functional.mse_loss(value, target[ids]) - entropy
+                shown_move = teach[ids] >= 0
+                if shown_move.any():  # 程序示范的走位，直接模仿
+                    loss = loss - TEACH * (heads[0].log_prob(teach[ids].clamp(min=0)) * shown_move).sum() / shown_move.sum()
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.agent.parameters(), 0.5)
