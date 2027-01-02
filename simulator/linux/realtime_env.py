@@ -23,6 +23,7 @@ PERIOD = 1 / HZ
 # 大转身的可选角度（度，右为正），0 表示精细瞄准。
 # 前 SEEK_MOVE 帧转完，余下几帧停住，等画面稳定后再决定下一次。
 SEEK, SEEK_MOVE, SEEK_HOLD = (0, -15, 15, -40, 40, -90, 90), 24 * HZ // 60, 30 * HZ // 60
+MOVE_HOLD = 18 * HZ // 60  # 移动每 0.3 秒重选一次
 PRESS = 12 * HZ // 60  # 60 Hz 时 拾取、换弹键每 12 帧点按一次
 WINDOW = 800  # 每步取最近 33 ms 的声音
 BANDS = 24
@@ -166,6 +167,11 @@ class RealtimeDuel(LocalDuel):
         """k 为回合内的步数，决定大转身进行到哪里；armed 为策略自己判断的“能不能打”。"""
         for i, (hand, action, ready, owed) in enumerate(zip(self.hands, actions, armed, self.owed)):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
+            phase = k % MOVE_HOLD / MOVE_HOLD
+            if phase >= 0.5:
+                move = [m for m in move if m != "jump"]  # 按下的瞬间才起跳，所以中途松开
+            elif phase < 0.34 and "sprint" in move:
+                move = [m for m in move if m != "crouch"]  # 滑铲要先跑起来
             aim = ("aim",) if action[4] and ready else ()
             if ready and key == "interact" or not ready and key == "attack":
                 key = None  # 有枪不捡，没枪不挥拳

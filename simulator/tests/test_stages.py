@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "r5r"), str(ROOT)]
 from kick import Kick  # noqa: E402
-from squad_task import aims, ending, foes, outcome, settled  # noqa: E402
+from squad_task import aims, dance, ending, foes, outcome, settled, struck  # noqa: E402
 from stages import STAGES, WINDOW, Ladder, zooms  # noqa: E402
 
 
@@ -74,6 +74,21 @@ class Recoil(unittest.TestCase):
     def test_shotguns_gain_nothing_from_scopes(self):
         self.assertFalse(zooms("mp_weapon_mastiff"))
         self.assertTrue(zooms("mp_weapon_r97"))
+
+
+class Body(unittest.TestCase):
+    def test_only_sideways_speed_counts(self):
+        at = lambda t, x, y: dict(time=t, pos=[x, y, 0.0])
+        foe = [at(0.0, 400.0, 0.0)]
+        self.assertAlmostEqual(dance(at(0.0, 0.0, 0.0), at(0.1, 0.0, 6.0), foe), 0.5, delta=0.01)
+        self.assertAlmostEqual(dance(at(0.0, 0.0, 0.0), at(0.1, 20.0, 0.0), foe), 0.0)
+        self.assertIsNone(dance(at(0.0, 0.0, 0.0), at(0.1, 0.0, 6.0), []))
+
+    def test_struck_fades(self):
+        times = [k / 10 for k in range(40)]
+        history = [(t, [dict(taken=30 if t >= 1.0 else 0)]) for t in times]
+        got = [struck(history, times, t, 0) for t in (0.5, 1.3, 2.0, 3.5)]
+        self.assertEqual(got, [0, 1, -1, 0])
 
 
 class Steps(unittest.TestCase):

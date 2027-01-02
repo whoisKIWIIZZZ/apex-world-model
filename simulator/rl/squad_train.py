@@ -24,7 +24,7 @@ from duel_realtime import (
 from duel_env import turn_scale
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
-from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, settled, side, winner
+from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, settled, side, struck, winner
 from torch import nn
 from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
 
@@ -49,7 +49,7 @@ class SquadTrainer(base.Trainer):
             self.judge.load_state_dict(torch.load(saved, weights_only=True))
         rate = float(os.environ.get("R5C_LR", 1e-4))
         # 识别部分只由监督训练，可以学得快；策略部分慢慢来。
-        sees = [*self.agent.eyes.localizer.parameters(), *self.agent.sight.parameters()]
+        sees = [*self.agent.eyes.localizer.parameters(), *self.agent.sight.parameters(), *self.agent.hits.parameters()]
         rest = [p for p in self.agent.parameters() if not any(p is q for q in sees)]
         self.optimizer = torch.optim.Adam([
             dict(params=rest, lr=rate), dict(params=sees, lr=1e-3), dict(params=list(self.judge.parameters()), lr=5e-4),
@@ -57,6 +57,9 @@ class SquadTrainer(base.Trainer):
         self.replay, self.drills = deque(maxlen=14), int(os.environ.get("R5C_DRILLS", 200))
         self.states = torch.zeros((CAPACITY, OVERVIEW), device="cuda")
         self.past = copy.deepcopy(self.initial)
+        if os.environ.get("R5C_RELEARN") == "move":
+            self.agent.relearn_moving()
+            print("走位习惯已重置", flush=True)
         self.agent.strict = self.past.strict = True  # 起点模型保持原样，作对照
         self.pool = [copy.deepcopy(self.initial.state_dict())]
         self.everyone = Fast(self.agent, COUNT)
@@ -214,7 +217,7 @@ class SquadTrainer(base.Trainer):
             t["reward"] = list(np.array(t["reward"]) - SHAKE * np.abs(np.diff(turn, axis=0, prepend=turn[:1])).sum(1))
             way = np.sign(turn[:, 0])
             t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
-            t["label"], t["bearing"], t["goods"], t["off"], t["high"], views = [], [], [], [], [], []
+            t["label"], t["bearing"], t["goods"], t["off"], t["high"], t["hurt"], views = [], [], [], [], [], [], []
             t["reward"] = list(np.array(t["reward"]) - SWITCH * np.abs(np.diff(act[:, 4], prepend=act[:1, 4])))
             for n, ((stamp, view, (zoom, _, owed), saw), chosen) in enumerate(zip(t.pop("note"), act)):
                 focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
@@ -228,6 +231,7 @@ class SquadTrainer(base.Trainer):
                         t["reward"][n] += PULL * min(turn[n, 1] * turn_scale(zoom), need)
                 t["label"].append((*best, *spots))
                 t["bearing"].append(toward)
+                t["hurt"].append(struck(history, times, stamp, i))
                 rows = moment(history, times, stamp)
                 t["goods"].append((0.0, 0.0, 0.0, 2, 0.0, 2 + (rows[i]["clip"] > 0)))
                 views.append(overview(rows, i, self.env.start))
@@ -258,6 +262,7 @@ class SquadTrainer(base.Trainer):
 
     def update(self, tracks):
         row = super().update(tracks)
+        row["hit_side"] = self.hit_side
         row["gpu_gb"] = [round(f() / 2**30, 1) for f in (torch.cuda.memory_allocated, torch.cuda.memory_reserved)]  # 实际在用、向显卡占着的
         torch.cuda.empty_cache()  # 每批大小不同，碎片会越攒越多
         row["stage"] = f"{EACH}v{EACH}"

@@ -18,7 +18,7 @@ from medic import TICK, Medic, Patient
 from realtime_env import HZ
 from shop import GEAR, GUNS, NAMES, RICH, Shopper, worth
 from squad_env import IDLE
-from squad_task import LIFE, STEADY, facing, settled, side, turned
+from squad_task import LIFE, STEADY, dance, facing, settled, side, turned
 from squad_train import BATCH, COUNT, SquadTrainer
 from stages import STAGES, Ladder, Reach, zooms
 from vision import HEIGHT, WIDTH
@@ -30,6 +30,8 @@ KEYS = dict(battery="8", kit="6", holster="1")  # 与 duel_env.KEYS 相同
 QUICK = 1.5  # 转身阶段：这么多秒内稳定面对对手算达标
 SELF, SCRIPT = 0.85, 0.15
 OWN = 0.3  # 买枪对枪之后的各阶段，仍有这么多回合直接随机发枪
+DANCE = float(os.environ.get("R5C_DANCE", 0))  # 看得见对手时，一直横移每秒加多少、站着不动每秒扣多少
+RUN_GUN = float(os.environ.get("R5C_RUN_GUN", 0))  # 横移中造成的伤害多给几成
 
 
 class StageTrainer(SquadTrainer):
@@ -158,6 +160,7 @@ class StageTrainer(SquadTrainer):
 
     # ---- 对枪 ----
     def begin(self, kind):
+        self.paces = []
         self.index = 1 if self.ladder.at == 0 else self.ladder.pick(self.rng)
         if kind == "first":  # 与起点模型比较时固定用当前阶段
             self.index = max(1, self.ladder.at)
@@ -184,8 +187,15 @@ class StageTrainer(SquadTrainer):
         return gap
 
     def extra(self, old, new):
-        """整图阶段：还没看见人时，朝最近的对手每走近 500 单位 +1。"""
+        """看见对手时横移加分、站着扣分，横移中打中人多给；整图阶段还没看见人时，朝最近的对手每走近 500 单位 +1。"""
         out = np.zeros(COUNT)
+        for i, (a, b) in enumerate(zip(old, new)):
+            if self.still or a["out"] or b["out"] or b.get("rest"):
+                continue
+            pace = dance(a, b, [new[j] for j in b["see"]])
+            if pace is not None:
+                out[i] += DANCE * (b["time"] - a["time"]) * (2 * pace - 1) + RUN_GUN * pace * (b["dealt"] - a["dealt"]) / 50
+                self.paces.append((pace, b["eye"][2] - b["pos"][2] < 50, abs(b["pos"][2] - a["pos"][2]) > 3))
         if self.stage.wide:
             for i, (a, b) in enumerate(zip(old, new)):
                 if a["out"] or b["out"] or b["see"]:
@@ -223,6 +233,7 @@ class StageTrainer(SquadTrainer):
             if STAGES[self.ladder.at].shop:
                 self.shopper.restart()
         metrics["grade"] = round(self.ladder.mean(), 2)
+        metrics["body"] = np.mean(self.paces, 0).round(2).tolist() if self.paces else None  # 看得见对手时：横移快慢、蹲的比例、离地的比例
 
     def choose(self):
         kind = super().choose()

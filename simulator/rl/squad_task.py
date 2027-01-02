@@ -147,6 +147,27 @@ def aims(history, times, t, i, view, focal, scale):
     return best, spots, mates, toward
 
 
+def struck(history, times, t, i, lasts=0.6, fades=1.5):
+    """画面里有没有“刚被打中”的红色箭头：1 有，0 没有，-1 可能正在消失，说不准。"""
+    at = lambda m: history[max(0, bisect.bisect_right(times, m) - 1)][1][i]["taken"]
+    now = at(t - 0.05)
+    if now > at(t - 0.05 - lasts):
+        return 1
+    return -1 if at(t + 0.05) > at(t - fades) else 0
+
+
+def dance(a, b, foes, full=120.0):
+    """看得见对手时横移得多快：垂直于对手方向的速度，0 为不动，full（单位/秒）以上为 1。看不见时为 None。"""
+    dt = b["time"] - a["time"]
+    if dt <= 0 or not foes:
+        return None
+    near = min(foes, key=lambda r: math.dist(r["pos"], b["pos"]))
+    x, y = (near["pos"][k] - b["pos"][k] for k in (0, 1))
+    vx, vy = (b["pos"][k] - a["pos"][k] for k in (0, 1))
+    side = abs(vx * y - vy * x) / max(1.0, math.hypot(x, y)) / dt
+    return min(1.0, side / full)
+
+
 def overview(rows, i, start, deadline=DEADLINE):
     """价值网络用的全局状态：自己、队友、对手（近的在前）。策略看不到它。"""
     me = rows[i]

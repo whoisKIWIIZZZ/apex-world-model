@@ -22,11 +22,12 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
+from actions import AGILE
 from duel_task import STEADY, ACTIONS, ending, facing, goods, label, looted, outcome, winner
 from vision import DEGREES, ZOOM_FOCAL, FOCAL, GRID, GUIDANCE, HEIGHT, SCALE, WIDTH, Encoder, MotionGrid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
-from realtime_env import BANDS, HZ, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
+from realtime_env import BANDS, HZ, MOVE_HOLD, SEEK, SEEK_HOLD, connect, frame_state  # noqa: E402
 from duel_scene import HEALTH, SHIELD, SITES  # noqa: E402
 from seek import Memory  # noqa: E402
 from lessons import LESSONS, Course, score  # noqa: E402
@@ -39,7 +40,7 @@ MEMORY = 5
 DRILL_SHARE = 0.25  # 进入蓝箱阶段后仍保留的转身练习比例
 ALIGN = float(os.environ.get("R5C_ALIGN", 0))  # 准星离人多少像素以内才倾向开火（高斯宽度）；0 为看见就开火
 REPLAY = int(os.environ.get("R5C_REPLAY", 1000))  # 每批最多留多少帧供识别部分反复练；每帧约 2 MB 显存，共留 14 批
-MOVE_HOLD, KEY_HOLD, AIM_HOLD = 18 * HZ // 60, -(-3 * HZ // 60), int(os.environ.get("R5C_AIM_HOLD", 12)) * HZ // 60
+KEY_HOLD, AIM_HOLD = -(-3 * HZ // 60), int(os.environ.get("R5C_AIM_HOLD", 12)) * HZ // 60
 HEARD = 30  # 听最近 30 步（0.5 秒）
 BACK = -(-3 * HZ // 60)  # 60 Hz 时 运动特征与 3 帧（50 ms）前的画面比较
 CAPACITY = int(os.environ.get("R5C_CAPACITY", 7000))  # 一批最多保存的画面数，约 14 GB 显存
@@ -47,7 +48,7 @@ BATCH_FRAMES = 4000
 # 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
 RIVAL = os.environ.get("R5C_RIVAL") == "1"  # 对手是真人：只用策略一方（下标 0）的轨迹训练
 SHAKE = float(os.environ.get("R5C_SHAKE", 0.006))
-ENTROPY = (0.008, 0.002, 0.002, 0.008, 0.008, 0.008)
+ENTROPY = (float(os.environ.get("R5C_MOVE_ENTROPY", 0.008)), 0.002, 0.002, 0.008, 0.008, 0.008)
 TURNS = [[c * DEGREES for c in h] for h in ACTIONS[1:3]]
 LONGEST = 2600  # 一回合最多的画面数（捡枪任务 20 秒）
 LOOT_SHARE = float(os.environ.get("R5C_LOOT", 0))  # 空手出生、自己捡枪和子弹的回合比例
@@ -70,6 +71,35 @@ class Ears(nn.Module):
 
     def forward(self, sound):
         return self.net(sound.transpose(1, 2))
+
+
+class Hits(nn.Module):
+    """被打中时准星周围的红色箭头指向对手：看画面中央偏下一块，给出（中枪的概率，右、前）。"""
+
+    def __init__(self):
+        super().__init__()
+        h, w, c = GRID
+        self.rows, self.cols = slice(h // 3, h * 5 // 6), slice(w // 4, w * 3 // 4)
+        cells = len(range(h)[self.rows]) * len(range(w)[self.cols])
+        self.token = nn.Linear(c, 12)
+        self.net = nn.Sequential(nn.GELU(), nn.Flatten(), nn.Linear(12 * cells, 64), nn.GELU(), nn.Linear(64, 3))
+
+    def forward(self, grid):
+        """(N, 3)：中枪的 logit、右、前。"""
+        return self.net(self.token(grid[:, self.rows, self.cols].flatten(1, 2)))
+
+    def told(self, grid):
+        hit, way = self(grid).split((1, 2), 1)
+        hit = hit.sigmoid()
+        return torch.cat((hit, hit * way), 1)
+
+    def loss(self, grid, hurt, toward):
+        """hurt：1 刚中枪、0 没有、-1 说不准（不教）。toward：对手方位（右、前、距离）。"""
+        out, known, hit = self(grid), (hurt >= 0).float(), (hurt > 0).float()
+        share = ((hit * known).sum() / known.sum().clamp(min=1)).clamp(0.02, 0.98)
+        weight = known * torch.where(hit > 0, 0.5 / share, 0.5 / (1 - share))
+        loss = (nn.functional.binary_cross_entropy_with_logits(out[:, 0], hit, reduction="none") * weight).mean()
+        return loss + ((out[:, 1:] - toward[:, :2]).square().sum(1) * hit).sum() / hit.sum().clamp(min=1)
 
 
 class Items(nn.Module):
@@ -137,7 +167,8 @@ class Agent(nn.Module):
         # 对手是否在画面里：只看热图峰值处的特征。
         self.sight = nn.Sequential(nn.Linear(GRID[2], 32), nn.GELU(), nn.Linear(32, 1))
         # 往哪边大转身：声音、记忆、是否看得见。
-        self.seek = nn.Sequential(nn.Linear(64 + 3 + MEMORY + 1 + 3, 64), nn.Tanh(), nn.Linear(64, len(SEEK)))
+        self.hits = Hits()
+        self.seek = nn.Sequential(nn.Linear(64 + 3 + MEMORY + 1 + 3 + 3, 64), nn.Tanh(), nn.Linear(64, len(SEEK)))
         self.critic = nn.Sequential(nn.Linear(size, 128), nn.Tanh(), nn.Linear(128, 1))
         with torch.no_grad():
             nn.init.orthogonal_(self.actor.weight, 0.01)
@@ -165,6 +196,14 @@ class Agent(nn.Module):
         nn.init.orthogonal_(self.actor.weight[rows], 0.01)
         self.actor.bias[rows] = 0
         self.actor.weight[moves : moves + turns, seen - GUIDANCE : seen - GUIDANCE + turns] = torch.eye(turns, device=self.actor.weight.device)
+        self.prime()
+
+    @torch.no_grad()
+    def relearn_moving(self):
+        """忘掉站位和走位的旧习惯，各种移动重新平均地试；瞄准、开火不变。"""
+        rows = slice(0, len(ACTIONS[0]))
+        nn.init.orthogonal_(self.actor.weight[rows], 0.01)
+        self.actor.bias[rows] = 0
         self.prime()
 
     def look(self, grid, zoom):
@@ -227,7 +266,7 @@ class Agent(nn.Module):
         ears = self.ears(sound)
         where = self.ears.where(ears).detach()
         x = torch.cat((eyes, ready, zoom.clamp(max=1), ears, where, want), 1)
-        seek = self.seek(torch.cat((ears, where, memory, sight, phase), 1))
+        seek = self.seek(torch.cat((ears, where, memory, sight, phase, self.hits.told(pairs[:, 1]).detach()), 1))
         return torch.cat((self.actor(x), seek), 1), self.critic(x), sight, yaw, stage[:, None].to(sight.dtype)
 
     def restore(self, path):
@@ -237,6 +276,10 @@ class Agent(nn.Module):
             if name not in own:
                 print("存档里的", name, "已不再使用", flush=True)
                 continue
+            if name.startswith("actor.") and len(own[name]) - len(value) == len(AGILE):  # 旧存档没有身法动作：插在移动头末尾，几乎不选
+                at = len(ACTIONS[0]) - len(AGILE)
+                fresh = torch.zeros((len(AGILE), *value.shape[1:]), device=value.device) - (12 if name == "actor.bias" else 0)
+                value = torch.cat((value[:at], fresh, value[at:]))
             part = own[name][tuple(slice(n) for n in value.shape)]
             if part.shape != value.shape:
                 raise ValueError(f"存档与网络不符：{name}")
@@ -580,6 +623,14 @@ class Trainer:
         miss = (self.agent.items.centers[heat.argmax(1)] - truth[rows, :2]).norm(dim=1).median().item()
         return [*scores, math.degrees(math.atan(miss / FOCAL))]
 
+    @torch.no_grad()
+    def check_hits(self, now, hurt, bearing, labels):
+        """[刚中枪时认出来的比例, 没中枪时误报的比例, 中枪且对手不在画面里时左右判断对的比例]，训练该批之前测。"""
+        rate = lambda good: round(good.float().mean().item(), 2) if len(good) >= 20 else None
+        pick = lambda which: self.agent.hits(self.bank[now[which.nonzero()[:, 0][:512]]].float())
+        side = (hurt > 0) & (labels[:, 2] == 0) & (bearing[:, 0].abs() > 0.3)
+        return [rate(pick(hurt > 0)[:, 0] > 0), rate(pick(hurt == 0)[:, 0] > 0), rate(pick(side)[:, 1].sign() == bearing[side, 0][:512].sign())]
+
     def tell_apart(self, grid, truth):
         """直接取敌人、队友所在格子的特征教“是不是敌人”，不必等只有队友的画面。"""
         people = truth[:, 4:19].reshape(-1, 5, 3)  # 三个敌人、两个队友
@@ -609,6 +660,8 @@ class Trainer:
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         aim = self.aim_error(now, labels)
         wares = join("goods", torch.float32)
+        hurt = join("hurt", torch.float32) if "hurt" in tracks[0] else torch.full((len(now),), -1.0, device="cuda")
+        self.hit_side = self.check_hits(now, hurt, bearing, labels)
         seen = [round(v, 2) for v in self.check_items(now, wares)]
         # 该往哪边大转身：对手在画面里、或就在正前方被挡住时为 0，否则取最接近的角度。
         left_over = torch.rad2deg(torch.atan2(bearing[:, 0], bearing[:, 1])) - self.zooms[now, 1]
@@ -644,10 +697,10 @@ class Trainer:
                 break
         # 定位头：相邻帧几乎相同，每 8 帧留一帧进回放。
         keep = torch.randperm(len(now), device="cuda")[: min(len(now) // 8, REPLAY)]
-        self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep]))
+        self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep], hurt[keep]))
         head, items, aux = self.agent.eyes.localizer, self.agent.items, []
         for j in range(self.drills):
-            frames, truth, sound, toward, aims, memory, turn, ware = self.replay[-1 - j % len(self.replay)]
+            frames, truth, sound, toward, aims, memory, turn, ware, harm = self.replay[-1 - j % len(self.replay)]
             ids = torch.randint(len(frames), (128,), device="cuda")
             loss = head.loss(frames[ids].float(), truth[ids])
             ears = self.agent.ears
@@ -659,7 +712,9 @@ class Trainer:
             with torch.no_grad():
                 _, found = items.find(frames[ids].float(), stage.clamp(max=1))
                 spotted = torch.where((stage < 2)[:, None], found, sight).sigmoid()
-            seek = self.agent.seek(torch.cat((heard, where.detach(), memory[ids], spotted, nn.functional.one_hot(stage, 3).float()), 1))
+                told = self.agent.hits.told(frames[ids].float())
+            seek = self.agent.seek(torch.cat((heard, where.detach(), memory[ids], spotted, nn.functional.one_hot(stage, 3).float(), told), 1))
+            loss = loss + self.agent.hits.loss(frames[ids].float(), harm[ids], toward[ids])
             loss = loss + items.loss(frames[ids].float(), ware[ids])
             loss = loss + nn.functional.mse_loss(where, toward[ids])
             shown = (truth[ids, 2] > 0).float()
@@ -671,7 +726,7 @@ class Trainer:
             loss = loss + nn.functional.cross_entropy(seek, turn[ids])
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_([*head.parameters(), *items.parameters(), *ears.parameters(), *self.agent.sight.parameters(), *self.agent.seek.parameters()], 2.0)
+            nn.utils.clip_grad_norm_([*head.parameters(), *items.parameters(), *ears.parameters(), *self.agent.sight.parameters(), *self.agent.seek.parameters(), *self.agent.hits.parameters()], 2.0)
             self.optimizer.step()
             aux.append(loss.item())
         self.updates += 1

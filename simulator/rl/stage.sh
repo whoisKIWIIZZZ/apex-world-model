@@ -5,6 +5,8 @@ export R5C_ALIGN="${R5C_ALIGN:-16}" R5C_DRILLS="${R5C_DRILLS:-400}"
 # 压枪：开火时准星偏高，每往下拉 1° 奖励多少；开关镜：每次扣多少、多少帧（按 60 Hz 计）才能改一次
 export R5C_PULL="${R5C_PULL:-0.05}" R5C_SWITCH="${R5C_SWITCH:-0.1}" R5C_AIM_HOLD="${R5C_AIM_HOLD:-30}"
 # R5C_LOGS=<客户端日志目录>：读后坐力，不设则标签里没有后坐力，学不会压枪
+# 身法：动作表里加横移蹲、横移跳、滑铲；横移加分、站着扣分；横移中的伤害多给五成。R5C_RELEARN=move 把走位习惯重置一次
+export R5C_AGILE="${R5C_AGILE:-1}" R5C_DANCE="${R5C_DANCE:-0.3}" R5C_RUN_GUN="${R5C_RUN_GUN:-0.5}" R5C_MOVE_ENTROPY="${R5C_MOVE_ENTROPY:-0.015}"
 # 可选：R5C_SHOP、R5C_MEDIC 为商店和打药的存档；R5C_ORDERS、R5C_TEXT 为文字指令的存档和文本模型目录。
 set -eu
 cd "$(dirname "$0")"
