@@ -249,21 +249,25 @@ class StageEnv(SquadDuel):
         self.owed = [[0.0, 0.0] for _ in self.hands]
         self.round += 1
         self.stage, self.facts = stage, None
-        if reach:
-            guns, self.facts = self.scene.deal_far(stage, reach)
-            gap = sum(f[1] for f in self.facts) / 3
-        else:
-            gap = self.scene.deal(stage, guns)
+        for left in (2, 1, 0):  # 偶尔有人一出生就死，原因未明：换场地重摆
+            if reach:
+                guns, self.facts = self.scene.deal_far(stage, reach)
+                gap = sum(f[1] for f in self.facts) / 3
+            else:
+                gap = self.scene.deal(stage, guns)
+            for i, have in enumerate(stock or [(0, 0)] * COUNT):
+                self.scene.stock(i, *have)
+            time.sleep(0.8)
+            rows = self.scene.read()
+            bad = [r for r in rows if r["out"] or r["left"] < 150 or (r["clip"] <= 0 and r["gun"] == GUN)]
+            if not bad:
+                break
+            print("开局异常", [(r["pos"], r["left"], r["gun"]) for r in bad], flush=True)
+            if not left:
+                raise RuntimeError(f"对战初始状态异常：{bad[0]}")
         self.guns = guns
-        for hand, gun in zip(self.hands, guns):
+        for hand, gun, r in zip(self.hands, guns, rows):
             hand.power, hand.rise, hand.steady = scope(gun)
-        for i, have in enumerate(stock or [(0, 0)] * COUNT):
-            self.scene.stock(i, *have)
-        time.sleep(0.8)
-        rows = self.scene.read()
-        for hand, r in zip(self.hands, rows):
-            if r["out"] or r["left"] < 150 or (r["clip"] <= 0 and r["gun"] == GUN):
-                raise RuntimeError(f"对战初始状态异常：{r}")
             hand.anchor(r["angles"])
         self.start = rows[0]["time"]
         self.history = [(time.monotonic(), self.note(rows))]
