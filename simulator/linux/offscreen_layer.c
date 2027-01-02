@@ -525,7 +525,15 @@ static void span_add(struct buf *b) { // 需持有写锁
     spans[k] = (struct span){b->address, b->address + b->size, b->handle};
 }
 static VKAPI_ATTR VkResult VKAPI_CALL TAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    // CPU 可直写的显存（BAR）全卡只有 256 MB，几个客户端就占满。之后 DXVK 每帧重试上千次，每次失败都要抢驱动的全局锁，
+    // 帧率掉到个位数。刚失败过的类型，1 秒内同样大或更大的申请直接报失败，让它退回普通内存。
+    static _Atomic uint64_t failed_at[VK_MAX_MEMORY_TYPES], failed_size[VK_MAX_MEMORY_TYPES];
+    unsigned type = i->memoryTypeIndex % VK_MAX_MEMORY_TYPES;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000, last = atomic_load(&failed_at[type]);
+    if (last && now - last < 1000 && i->allocationSize >= atomic_load(&failed_size[type])) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkResult r = find_device(dev)->AllocateMemory(dev, i, a, out);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) { atomic_store(&failed_size[type], i->allocationSize); atomic_store(&failed_at[type], now); }
     if (r == VK_SUCCESS) { track_write(); struct mem *m = FIND(mems, *out, 1); if (m) *m = (struct mem){*out, NULL, i->memoryTypeIndex}; track_write_end(); }
     return r;
 }
