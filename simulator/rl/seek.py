@@ -7,6 +7,36 @@ from realtime_env import HZ, SEEK
 LAP, REST = 360.0, 60.0  # 跟丢后最多转多少度；转满后每秒恢复多少度，恢复一半可再找
 
 
+class Lead:
+    """提前量：由最近几帧画面里的对手方向估计他横向移动多快（度/秒，右为正）。只用自己的识别结果和自己的转动。"""
+
+    SPAN, LIMIT = 6, 80.0
+
+    def __init__(self):
+        self.marks = []
+
+    def note(self, seen, stamp, view, error):
+        """view 为这帧画面的朝向（左为正），error 为画面里对手在右边多少度。"""
+        if not seen:
+            self.marks = []
+            return
+        world = view - error
+        if self.marks:  # 换了目标或认错时方向会突变，从头来
+            world = self.marks[-1][1] + (world - self.marks[-1][1] + 180) % 360 - 180
+            if abs(world - self.marks[-1][1]) > 8:
+                self.marks = []
+        self.marks = [*self.marks, (stamp, world)][-self.SPAN :]
+
+    def rate(self):
+        if len(self.marks) < 4:
+            return 0.0
+        n = len(self.marks)
+        t, w = (sum(m[k] for m in self.marks) / n for k in (0, 1))
+        spread = sum((a - t) ** 2 for a, _ in self.marks)
+        slope = sum((a - t) * (b - w) for a, b in self.marks) / spread if spread > 1e-6 else 0.0
+        return max(-self.LIMIT, min(self.LIMIT, -slope))
+
+
 class Memory:
     """一名玩家的短期记忆：最后在画面里看到对手的方向，以及之后自己转了多少。
 

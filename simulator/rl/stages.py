@@ -62,6 +62,7 @@ class Reach:
 class Stage:
     name: str
     goal: float  # 最近 WINDOW 个成绩的平均值达到它就解锁下一阶段
+    sway: float = 0.0  # 这么多成的回合由程序安排横移，只练瞄准；其余自己走
     each: int = 1  # 每队人数；1 表示三块场地同时各打一场 1v1
     still: bool = False  # 不许移动
     gap: tuple = (180.0, 320.0)  # 两队相距
@@ -80,6 +81,7 @@ STAGES = (
     Stage("买枪", 0.95, shop=True, fight=False, grade="bought"),
     Stage("站着瞄准", 0.8, still=True),
     Stage("走动对枪", 0.7, gap=(200.0, 440.0), spread=(0.0, 30.0), deadline=10.0),
+    Stage("横移对枪", 0.55, gap=(200.0, 320.0), spread=(0.0, 15.0), deadline=12.0, grade="dance", sway=0.5),
     Stage("换枪换距离", 0.75, spread=(0.0, 30.0), deadline=14.0, far=True, guns=True, grade="reach"),
     Stage("转身找人", 0.8, gap=(200.0, 440.0), spread=(60.0, 180.0), deadline=10.0, guns=True, grade="faced"),
     Stage("受伤打药", 0.9, fight=False, deadline=16.0, heal=True, grade="healed"),

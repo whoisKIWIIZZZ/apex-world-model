@@ -21,7 +21,9 @@ import torch
 from duel_realtime import (
     ACTED, BACK, BANDS, CAPACITY, GAMMA, HEARD, LAMBDA, RUN, SEEK, SHAKE, TOTAL, TURNS, Encoder, Fast, Memory, draw, masks,
 )  # fmt: skip
+from actions import ACTIONS
 from duel_env import turn_scale
+from seek import Lead
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
 from squad_task import DEADLINE, LIFE, OVERVIEW, aims, astray, ending, facing, left, moment, outcome, overview, settled, side, struck, winner
@@ -32,6 +34,7 @@ EACH = int(os.environ.get("R5C_EACH", 2))
 COUNT = 2 * EACH
 GAP = (300.0, 480.0)
 PULL = float(os.environ.get("R5C_PULL", 0))  # 开火且准星偏高时，每往下拉 1° 的奖励；往上同样扣，来回晃得不到好处
+LEAD = float(os.environ.get("R5C_LEAD", 0))  # 按对手横移的速度提前瞄多少秒
 MISS = float(os.environ.get("R5C_MISS", 0))  # 开火时每秒最多扣多少，与准星偏出身体的距离成正比
 SWITCH = float(os.environ.get("R5C_SWITCH", 0))  # 每开或关一次镜扣多少
 TURN = float(os.environ.get("R5C_SPREAD", 30))  # 出生朝向最多偏多少度
@@ -40,6 +43,9 @@ LONGEST = round(DEADLINE * HZ * COUNT) + 2 * COUNT
 BATCH = 4500
 WON = {1: 1, -1: 0, 0: None}
 KEEP_EVERY = 10  # 每这么多次更新存一份到对手池
+# 横移用的动作：左、右，各带跳、带蹲
+SWAY = [ACTIONS[0].index(m) if m in ACTIONS[0] else ACTIONS[0].index(m[:1]) for m in (("left",), ("right",), ("left", "jump"), ("right", "jump"), ("left", "crouch"), ("right", "crouch"))]
+SIDE = {m: k % 2 for k, m in enumerate(SWAY)}
 
 
 class SquadTrainer(base.Trainer):
@@ -86,6 +92,13 @@ class SquadTrainer(base.Trainer):
         self.env.reset(gap, TURN)
         return gap
 
+    sway = False  # 这回合的走位由程序安排
+
+    def swing(self, last):
+        """横移：多半保持方向，偶尔换向，夹杂跳和蹲。"""
+        way = SIDE.get(int(last), 0) ^ int(self.rng.random() < 0.4)
+        return SWAY[way + 2 * int(self.rng.choice(3, p=(0.7, 0.15, 0.15)))]
+
     hip = [False] * COUNT  # 谁的枪不需要开镜
 
     def assist(self, k, rows, sight, living, sent):
@@ -104,6 +117,7 @@ class SquadTrainer(base.Trainer):
         learn = [i for i in range(n) if kind == "self" or side(i, n) == mine]
         gap = self.begin(kind)
         minds = [Memory() for _ in range(n)]
+        leads, self.lead = [Lead() for _ in range(n)], LEAD if os.environ.get("R5C_LEAD_AB") != "1" or self.round // 2 % 2 else 0.0
         seen, used, k = [False] * n, 1, 0
         held = np.zeros((n, 6), int)
         heard = np.zeros((n, HEARD, 2 * BANDS), np.float32)
@@ -137,6 +151,8 @@ class SquadTrainer(base.Trainer):
             self.sounds[at : at + n] = torch.from_numpy(heard).cuda()
             self.zooms[at : at + n] = torch.tensor(zooms, device="cuda", dtype=torch.float32)
             yaws = [view[1] - aim[1] for view, aim in zip(views, zooms)]
+            if self.lead:  # 当作“少转了这么多”，瞄准和开火时机都按提前后的位置算
+                self.zooms[at : at + n, 1] -= torch.tensor([x.rate() * self.lead for x in leads], device="cuda", dtype=torch.float32)
             self.memories[at : at + n] = torch.tensor([m.recall(y) for m, y in zip(minds, yaws)], device="cuda", dtype=torch.float32)
             out = self.infer(kind, mine, old, at).float().cpu().numpy().astype(np.float64)
             marks.append(time.monotonic())
@@ -150,6 +166,10 @@ class SquadTrainer(base.Trainer):
             held = np.where(mask, acts, held)
             if self.still:
                 held[:, 0], mask[0] = 0, False
+            elif self.sway:
+                if mask[0]:
+                    held[:, 0] = [self.swing(x) for x in held[:, 0]] if k else self.rng.choice(SWAY[:2], n)
+                mask[0] = False
             held[sees, 5] = 0
             held[self.hip, 4] = 0
             sent = np.where(np.array(living)[:, None], held, neutral)
@@ -158,6 +178,7 @@ class SquadTrainer(base.Trainer):
             if kind == "script":
                 env.script([i for i in range(n) if i not in learn])
             for i, mind in enumerate(minds):
+                leads[i].note(sees[i], stamps[i], views[i][1], yaw[i])
                 mind.note(sees[i], views[i][1], yaw[i], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
             now = time.monotonic()
             parts.append(np.diff([*marks, now]) * 1000)
@@ -191,7 +212,7 @@ class SquadTrainer(base.Trainer):
                 self.tally[kind].append((WON[settled(final, i)], dealt[mine], dealt[1 - mine]))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:] or [0], [50, 95])]
         metrics = dict(
-            round=self.round, kind=kind, mine=mine, winner=best, left=left(final), seconds=round(final[0]["time"] - env.start, 1), frames=k,
+            round=self.round, kind=kind, lead=round(self.lead, 3), sway=self.sway, mine=mine, winner=best, left=left(final), seconds=round(final[0]["time"] - env.start, 1), frames=k,
             gap=round(gap), dealt=[round(r["dealt"]) for r in final], downs=[r["downs"] for r in final],
             faced=round(float(np.mean([s is True for s in seen])), 2), confused=confused,
             visible=round(float(np.mean([bool(r["see"]) for _, h in history for r in h if not r["out"]])), 2),

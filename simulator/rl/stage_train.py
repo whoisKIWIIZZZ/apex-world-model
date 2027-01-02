@@ -169,6 +169,7 @@ class StageTrainer(SquadTrainer):
         stage = self.stage = STAGES[self.index]
         mine = self.round % 2
         self.scripted = [i for i in range(COUNT) if kind == "script" and side(i, COUNT) != mine]
+        self.sway = bool(self.rng.random() < stage.sway)
         self.still, self.bought, guns, stock = stage.still, None, [GUN] * COUNT, None
         if stage.guns:
             guns = [str(g) for g in self.rng.choice(NAMES, COUNT)]
@@ -194,7 +195,7 @@ class StageTrainer(SquadTrainer):
                 continue
             pace = dance(a, b, [new[j] for j in b["see"]])
             if pace is not None:
-                out[i] += DANCE * (b["time"] - a["time"]) * (2 * pace - 1) + RUN_GUN * pace * (b["dealt"] - a["dealt"]) / 50
+                out[i] += (3 if self.stage.sway else 1) * DANCE * (b["time"] - a["time"]) * (2 * pace - 1) + RUN_GUN * pace * (b["dealt"] - a["dealt"]) / 50
                 self.paces.append((pace, b["eye"][2] - b["pos"][2] < 50, abs(b["pos"][2] - a["pos"][2]) > 3))
         if self.stage.wide:
             for i, (a, b) in enumerate(zip(old, new)):
@@ -227,7 +228,10 @@ class StageTrainer(SquadTrainer):
             metrics.update(lanes=[f"{who} {far}" for who, far, _ in facts], reach={k: round(self.reach.top(k)) for k in self.reach.level})
         metrics.update(healed=sum(p.used for p in self.patients), dropped=sum(p.dropped for p in self.patients), stage=self.index + 1, name=self.stage.name, decided=decided, first_faced=faced, guns=[g[10:] for g in self.guns], told=sorted(i + 1 for i in self.bought["told"]) if self.bought else [])
         grades = [float(t is not None and t <= QUICK) for t in faced] if self.stage.grade == "faced" else [self.reach.mean()] * 3 if self.stage.grade == "reach" else decided
-        if kind == "self" and self.ladder.record(self.index, grades):
+        if self.stage.grade == "dance":  # 横移够快时分出的胜负才算；程序安排走位的回合不算成绩
+            metrics["body"] = np.mean(self.paces, 0).round(2).tolist() if self.paces else None
+            grades = [d * float(bool(self.paces) and np.mean([p[0] for p in self.paces]) >= 0.65) for d in decided]
+        if kind == "self" and not self.sway and self.ladder.record(self.index, grades):
             torch.save(self.agent.state_dict(), RUN / f"stage{self.index + 1}.pt")
             print(f"第 {self.index + 1} 阶段“{self.stage.name}”通过，进入“{STAGES[self.ladder.at].name}”", flush=True)
             if STAGES[self.ladder.at].shop:

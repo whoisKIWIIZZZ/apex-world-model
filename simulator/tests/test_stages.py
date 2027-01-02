@@ -76,6 +76,19 @@ class Recoil(unittest.TestCase):
         self.assertTrue(zooms("mp_weapon_r97"))
 
 
+class Ahead(unittest.TestCase):
+    def test_lead_follows_target_not_own_turning(self):
+        from seek import Lead
+
+        lead = Lead()
+        for k in range(6):  # 自己左转 2°/帧，对手以 30°/秒 向右移动
+            view = 2.0 * k
+            lead.note(True, k / 30, view, view + k * 1.0)
+        self.assertAlmostEqual(lead.rate(), 30, delta=0.1)
+        lead.note(False, 0.3, 0, 0)
+        self.assertEqual(lead.rate(), 0)
+
+
 class Body(unittest.TestCase):
     def test_only_sideways_speed_counts(self):
         at = lambda t, x, y: dict(time=t, pos=[x, y, 0.0])
