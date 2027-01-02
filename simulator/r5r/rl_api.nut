@@ -214,7 +214,7 @@ void function RL_Close( int n )
 void function RL_Rows( int id )
 {
 	array<entity> all = GetPlayerArray()
-	string s = "RR" + id + "|" + Time()
+	string s = "RR" + id + "|" + format( "%.3f", Time() )  // 直接拼接只有六位有效数字，开服 2.8 小时后就只剩一位小数
 	foreach ( p in all )
 	{
 		if ( !IsValid( p ) ) continue
