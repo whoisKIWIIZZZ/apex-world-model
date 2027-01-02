@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "r5r"), str(ROOT)]
+sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "r5r"), str(ROOT / "linux"), str(ROOT)]
 from kick import Kick  # noqa: E402
 from squad_task import aims, astray, dance, ending, foes, outcome, settled, struck  # noqa: E402
 from stages import STAGES, WINDOW, Ladder, zooms  # noqa: E402

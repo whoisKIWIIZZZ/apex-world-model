@@ -197,7 +197,7 @@ class SquadTrainer(base.Trainer):
                 heads = mask & np.array((True, held[i, 5] == 0, True, not busy[i], not busy[i] and not self.hip[i], True))
                 t["mask"].append(heads)
                 t["logp"].append(float((logps[i] * heads).sum()))
-                t["note"].append((stamps[i], views[i], zooms[i], bool(sees[i])))
+                t["note"].append((stamps[i], views[i], zooms[i], float(sight[i])))
             k += 1
         env.finish()
         history, times = env.history, [h[0] for h in env.history]
@@ -217,7 +217,8 @@ class SquadTrainer(base.Trainer):
         metrics = dict(
             round=self.round, kind=kind, lead=round(self.lead, 3), sway=self.sway, mine=mine, winner=best, left=left(final), seconds=round(final[0]["time"] - env.start, 1), frames=k,
             gap=round(gap), dealt=[round(r["dealt"]) for r in final], downs=[r["downs"] for r in final],
-            faced=round(float(np.mean([s is True for s in seen])), 2), confused=confused,
+            faced=round(float(np.mean([s is True for s in seen])), 2), confused=confused, doubt=self.doubt,  # doubt：把握度门槛 → [漏看, 误认]
+           
             visible=round(float(np.mean([bool(r["see"]) for _, h in history for r in h if not r["out"]])), 2),
             ads=round(float(np.mean([a[4] for t in tracks for a in t["act"]])), 2),
             returns=[round(sum(t["reward"]), 1) for t in tracks], flips=round(float(np.mean([t["flips"] for t in tracks])), 1),
@@ -265,16 +266,17 @@ class SquadTrainer(base.Trainer):
                 t["goods"].append((0.0, 0.0, 0.0, 2, 0.0, 2 + (rows[i]["clip"] > 0)))
                 views.append(overview(rows, i, self.env.start))
                 if best[2]:
-                    missed.append(not saw)
+                    missed.append(saw)
                 elif mates:
-                    alone.append(saw)
+                    alone.append(saw > 0.5)
                 else:
                     ghosts.append(saw)
             if views:
                 states = torch.tensor(views, device="cuda", dtype=torch.float32)
                 self.states[torch.tensor(t["now"], device="cuda")] = states
                 t["value"] = self.judge(states)[:, 0].tolist()
-        return [round(float(np.mean(x)), 2) if len(x) >= 10 else None for x in (alone, missed, ghosts)]
+        self.doubt = {str(c): [round(float(np.mean(x)), 2) if len(x) >= 10 else None for x in (np.array(missed) <= c, np.array(ghosts) > c)] for c in (0.5, 0.7, 0.8, 0.9)}
+        return [round(float(np.mean(alone)), 2) if len(alone) >= 10 else None, *self.doubt["0.5"]]
 
     @torch.no_grad()
     def aim_error(self, now, labels):
