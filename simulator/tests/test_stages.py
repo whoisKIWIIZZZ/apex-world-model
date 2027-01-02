@@ -118,7 +118,7 @@ class Ranges(unittest.TestCase):
 
         reach = Reach()
         self.assertEqual(reach.top("狙击枪"), 250)
-        for _ in range(6 * 8):
+        for _ in range(3 * 8):
             reach.record("狙击枪", 1)
         self.assertAlmostEqual(reach.top("狙击枪"), 3000)
         for _ in range(8):

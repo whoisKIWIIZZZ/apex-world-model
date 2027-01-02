@@ -36,6 +36,8 @@ class StageTrainer(SquadTrainer):
     def __init__(self, env, encoder):
         super().__init__(env, encoder)
         self.reach = Reach()
+        if (saved := os.environ.get("R5C_REACH")) and Path(saved).exists():
+            self.reach.level.update(json.loads(Path(saved).read_text()))
         self.ladder = Ladder(int(os.environ.get("R5C_STAGE", 1)) - 1)
         self.shopper = Shopper()
         self.medic, self.patients, self.scripted = Medic(), [], []
@@ -210,6 +212,7 @@ class StageTrainer(SquadTrainer):
             for lane, (who, far, edge) in enumerate(facts):
                 if edge and kind == "self":
                     self.reach.record(who, abs(settled(final, lane)))
+            (RUN / "reach.json").write_text(json.dumps(self.reach.level, ensure_ascii=False))
             metrics.update(lanes=[f"{who} {far}" for who, far, _ in facts], reach={k: round(self.reach.top(k)) for k in self.reach.level})
         metrics.update(healed=sum(p.used for p in self.patients), dropped=sum(p.dropped for p in self.patients), stage=self.index + 1, name=self.stage.name, decided=decided, first_faced=faced, guns=[g[10:] for g in self.guns], told=sorted(i + 1 for i in self.bought["told"]) if self.bought else [])
         grades = [float(t is not None and t <= QUICK) for t in faced] if self.stage.grade == "faced" else [self.reach.mean()] * 3 if self.stage.grade == "reach" else decided
@@ -247,6 +250,7 @@ class StageTrainer(SquadTrainer):
                 print("round", json.dumps(metrics, ensure_ascii=False), flush=True)
             began = time.monotonic()
             row = self.update(tracks)
+            row["gpu_gb"] = round(torch.cuda.max_memory_reserved() / 2**30, 1)
             row.update(stage=f"第{self.ladder.at + 1}阶段 {STAGES[self.ladder.at].name} {self.ladder.mean():.2f}/{STAGES[self.ladder.at].goal}", update_s=round(time.monotonic() - began, 1))
             if STAGES[self.ladder.at].heal:
                 self.medic.learn(200)

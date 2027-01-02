@@ -22,7 +22,7 @@ def scope(gun):
 
 
 class Reach:
-    """每类枪目前练到多远。在最远一段八场里有六成分出胜负就再拉远一档，不到两成半就拉近一档。"""
+    """每类枪目前练到多远。在最远一段八场里有六成分出胜负就再拉远一档（八成五拉远两档），不到两成半就拉近一档。"""
 
     STEP, GAMES = 1 / 6, 8
 
@@ -44,7 +44,7 @@ class Reach:
         games.append(decided)
         if len(games) == self.GAMES:
             mean = sum(games) / self.GAMES
-            step = self.STEP if mean >= 0.6 else -self.STEP if mean < 0.25 else 0
+            step = 2 * self.STEP if mean >= 0.85 else self.STEP if mean >= 0.6 else -self.STEP if mean < 0.25 else 0
             if step:
                 self.level[kind] = min(1.0, max(0.0, self.level[kind] + step))
                 games.clear()

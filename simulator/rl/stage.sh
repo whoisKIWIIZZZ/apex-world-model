@@ -1,11 +1,12 @@
 # R5Reloaded 分阶段训练，30 Hz。需要 R5C_FRAMES；显卡不要和游戏共用。R5C_STAGE=<从第几阶段开始>，R5C_RESUME=<存档>。
+# R5C_REACH=<reach.json> 接着上次各类枪练到的距离。
 # 可选：R5C_SHOP、R5C_MEDIC 为商店和打药的存档；R5C_ORDERS、R5C_TEXT 为文字指令的存档和文本模型目录。
 set -eu
 cd "$(dirname "$0")"
 umask 077
 mkdir -p runs
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH="..:../linux:../r5r:."
-export R5C_EACH=3 R5C_LIFE=150 R5C_CAPACITY="${R5C_CAPACITY:-14000}"
+export R5C_EACH=3 R5C_LIFE=150 R5C_CAPACITY="${R5C_CAPACITY:-10000}" R5C_REPLAY="${R5C_REPLAY:-320}"  # 合计约 29 GB 显存
 export R5C_HZ="${R5C_HZ:-30}" R5C_TURN="${R5C_TURN:-0.222222}" R5C_SMOOTH="${R5C_SMOOTH:-0.5}"
 # 六路画面时显卡约九成占用，个别客户端延迟稳定在 52–56 ms
 export R5C_MAX_LATENCY="${R5C_MAX_LATENCY:-0.07}"

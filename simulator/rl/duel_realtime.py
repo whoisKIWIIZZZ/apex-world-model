@@ -37,6 +37,7 @@ ACTED = [*(len(h) for h in ACTIONS), 2]  # 最后一个：是否开镜
 HEADS = [*ACTED, len(SEEK)]  # 大转身由单独的网络给出
 MEMORY = 5
 DRILL_SHARE = 0.25  # 进入蓝箱阶段后仍保留的转身练习比例
+REPLAY = int(os.environ.get("R5C_REPLAY", 1000))  # 每批最多留多少帧供识别部分反复练；每帧约 2 MB 显存，共留 14 批
 MOVE_HOLD, KEY_HOLD, AIM_HOLD = 18 * HZ // 60, -(-3 * HZ // 60), 12 * HZ // 60
 HEARD = 30  # 听最近 30 步（0.5 秒）
 BACK = -(-3 * HZ // 60)  # 60 Hz 时 运动特征与 3 帧（50 ms）前的画面比较
@@ -636,7 +637,7 @@ class Trainer:
             if np.mean(kls[-4:]) > 0.03:
                 break
         # 定位头：相邻帧几乎相同，每 8 帧留一帧进回放。
-        keep = torch.randperm(len(now), device="cuda")[: len(now) // 8]
+        keep = torch.randperm(len(now), device="cuda")[: min(len(now) // 8, REPLAY)]
         self.replay.append((self.bank[now[keep]].clone(), labels[keep], self.sounds[now[keep]].clone(), bearing[keep], self.zooms[now[keep]].clone(), self.memories[now[keep]].clone(), lesson[keep], wares[keep]))
         head, items, aux = self.agent.eyes.localizer, self.agent.items, []
         for j in range(self.drills):
