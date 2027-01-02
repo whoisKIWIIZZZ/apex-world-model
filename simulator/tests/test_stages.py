@@ -233,12 +233,13 @@ class Healing(unittest.TestCase):
         medic = Medic()
         medic.decide = lambda state: True
         p = Patient(medic)
-        keys = [p.tick(hurt(shield=0), False, t / 2) for t in range(10)]
+        keys = [p.tick(hurt(health=30, shield=0), False, t / 2) for t in range(10)]
         self.assertEqual(keys, ["battery"] + [None] * 9)
-        self.assertIsNone(p.tick(hurt(batteries=0), False, 5.5))
+        self.assertIsNone(p.tick(hurt(health=30, batteries=0), False, 5.5))
         self.assertEqual((p.used, p.kind), (1, None))
+        self.assertIsNone(p.tick(hurt(health=30, batteries=0), False, 6.0))  # 收尾动作里不按下一个
+        self.assertEqual(p.tick(hurt(health=30, batteries=0), False, 6.5), "kit")
         self.assertEqual(medic.memory[-1][2], 1.0)
-        self.assertEqual(medic.memory[-1][4], 0.0)
 
     @patch("medic.AILING", 0)
     def test_damage_is_not_healing(self):

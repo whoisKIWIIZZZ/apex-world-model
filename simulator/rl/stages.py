@@ -84,7 +84,7 @@ STAGES = (
     Stage("横移对枪", 0.55, gap=(200.0, 320.0), spread=(0.0, 15.0), deadline=12.0, grade="dance", sway=0.5),
     Stage("换枪换距离", 0.75, spread=(0.0, 30.0), deadline=14.0, far=True, guns=True, grade="reach"),
     Stage("转身找人", 0.8, gap=(200.0, 440.0), spread=(60.0, 180.0), deadline=10.0, guns=True, grade="faced"),
-    Stage("受伤打药", 0.9, fight=False, deadline=16.0, heal=True, grade="healed"),
+    Stage("受伤打药", 0.9, fight=False, deadline=18.0, heal=True, grade="healed"),
     Stage("买枪对枪", 0.7, gap=(200.0, 440.0), spread=(0.0, 90.0), deadline=14.0, shop=True, guns=True, heal=True),
     Stage("3v3 空地", 0.7, each=3, gap=(380.0, 600.0), spread=(0.0, 60.0), deadline=25.0, guns=True, heal=True),
     Stage("3v3 整图", 2.0, each=3, spread=(0.0, 0.0), deadline=45.0, shop=True, guns=True, wide=True, heal=True),

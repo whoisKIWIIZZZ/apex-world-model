@@ -16,6 +16,7 @@ TICK = 0.5
 BATTERY_TIME, KIT_TIME = 5.3, 8.2
 SIZE = 9
 GAMMA = 0.97
+SETTLE = 1.0  # 打完一个要等这么久，收尾动作里按下一个不认
 AILING = 0.1  # 每 0.5 秒、每缺 50 点血或盾的代价；没有它，“等一会再打”几乎不吃亏，学出来很犹豫
 
 
@@ -47,6 +48,7 @@ class Patient:
         self.last, self.unseen, self.unhurt, self.before = None, 5.0, 5.0, None
         self.owed, self.waited = 0.0, 0
         self.used = self.dropped = 0
+        self.free = -1e9  # 这之前不按下一个
 
     def tick(self, r, sight, now):
         """每 TICK 秒一次，返回要按的键（没有为 None）。now 为秒。"""
@@ -64,9 +66,10 @@ class Patient:
             limit = BATTERY_TIME if self.kind == "battery" else KIT_TIME
             if done or now - self.began > limit + 1.5:
                 self.used += done
+                self.free = now + SETTLE
                 self.kind = None
         self.owed, self.waited = self.owed + gain, self.waited + 1
-        if self.kind and self.unseen > 0 and self.unhurt >= 1:
+        if self.kind and self.unseen > 0 and self.unhurt >= 1 or now < self.free:
             return None
         kind = self.kind or remedy(r)
         state = kind and view(r, sight, self.unseen, self.unhurt, (now - self.began) / 10 if self.kind else 0.0, kind)
