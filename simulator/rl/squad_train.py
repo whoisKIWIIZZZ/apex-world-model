@@ -187,6 +187,7 @@ class SquadTrainer(base.Trainer):
             visible=round(float(np.mean([bool(r["see"]) for _, h in history for r in h if not r["out"]])), 2),
             ads=round(float(np.mean([a[4] for t in tracks for a in t["act"]])), 2),
             returns=[round(sum(t["reward"]), 1) for t in tracks], flips=round(float(np.mean([t["flips"] for t in tracks])), 1),
+            fire_deg=[round(float(np.median(t["off"])), 1) if len(t["off"]) >= 5 else None for t in tracks],  # 开火时准星离人多少度
             loop_ms=pct(loop), parts_ms=np.median(parts, 0).round(1).tolist(),  # 取画面（含等待）、声音和上传、推理、其余
             photon_to_action_ms=pct(age), stale=round(stale / (n * k), 2),
         )  # fmt: skip
@@ -204,9 +205,12 @@ class SquadTrainer(base.Trainer):
             t["reward"] = list(np.array(t["reward"]) - SHAKE * np.abs(np.diff(turn, axis=0, prepend=turn[:1])).sum(1))
             way = np.sign(turn[:, 0])
             t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
-            t["label"], t["bearing"], t["goods"], views = [], [], [], []
-            for stamp, view, zoom, saw in t.pop("note"):
-                best, spots, mates, toward = aims(history, times, stamp, i, view, FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom), SCALE)
+            t["label"], t["bearing"], t["goods"], t["off"], views = [], [], [], [], []
+            for (stamp, view, zoom, saw), chosen in zip(t.pop("note"), act):
+                focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
+                best, spots, mates, toward = aims(history, times, stamp, i, view, focal, SCALE)
+                if best[2] and chosen[3] == 1:
+                    t["off"].append(math.degrees(math.atan(math.hypot(*best[:2]) / focal)))
                 t["label"].append((*best, *spots))
                 t["bearing"].append(toward)
                 rows = moment(history, times, stamp)
@@ -224,18 +228,23 @@ class SquadTrainer(base.Trainer):
 
     @torch.no_grad()
     def aim_error(self, now, labels):
-        """热图峰值离最近的可见敌人多少度（中位数），训练该批之前测。"""
+        """定位结果离最近的可见敌人多少度（中位数，按各帧的开镜倍数换算），训练该批之前测。"""
         ids = (labels[:, 2] > 0).nonzero()[:, 0]
         if len(ids) < 10:
             return None
         ids = ids[torch.randperm(len(ids), device="cuda")[:512]]
-        xy = self.agent.eyes.localizer.centers[self.agent.heat(self.bank[now[ids]].float()).argmax(1)]
+        focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * self.zooms[now[ids], :1])
+        right, down, _ = self.agent.eyes.localizer.refine(self.agent.heat(self.bank[now[ids]].float()), focal)
+        x = focal * torch.deg2rad(right).tan()
+        xy = torch.cat((x, torch.sqrt(focal**2 + x.square()) * torch.deg2rad(down).tan()), 1)
         foes = labels[ids, 4:13].reshape(-1, 3, 3)
         gap = (foes[..., :2] - xy[:, None]).norm(dim=-1) + 1e6 * (foes[..., 2] == 0)
-        return round(math.degrees(math.atan(gap.amin(1).median().item() / FOCAL)), 2)
+        return round(torch.rad2deg(torch.atan(gap.amin(1) / focal[:, 0])).median().item(), 2)
 
     def update(self, tracks):
         row = super().update(tracks)
+        row["gpu_gb"] = [round(f() / 2**30, 1) for f in (torch.cuda.memory_allocated, torch.cuda.memory_reserved)]  # 实际在用、向显卡占着的
+        torch.cuda.empty_cache()  # 每批大小不同，碎片会越攒越多
         row["stage"] = f"{EACH}v{EACH}"
         for name in ("turn", "level", "stash", "items"):
             row.pop(name)

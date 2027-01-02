@@ -250,7 +250,6 @@ class StageTrainer(SquadTrainer):
                 print("round", json.dumps(metrics, ensure_ascii=False), flush=True)
             began = time.monotonic()
             row = self.update(tracks)
-            row["gpu_gb"] = round(torch.cuda.max_memory_reserved() / 2**30, 1)
             row.update(stage=f"第{self.ladder.at + 1}阶段 {STAGES[self.ladder.at].name} {self.ladder.mean():.2f}/{STAGES[self.ladder.at].goal}", update_s=round(time.monotonic() - began, 1))
             if STAGES[self.ladder.at].heal:
                 self.medic.learn(200)
