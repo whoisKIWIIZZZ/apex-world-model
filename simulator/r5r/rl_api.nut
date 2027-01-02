@@ -311,3 +311,66 @@ void function RL_Stock( int n, int batteries, int kits )
 	Remote_CallFunction_NonReplay( p, "ServerCallback_RefreshInventoryAndWeaponInfo" )
 	Remote_CallFunction_NonReplay( p, "ClientCodeCallback_OnPlayerConsumableInventoryChanged", p )
 }
+
+// ---- 找路：沿导航网格的真实路线，不会穿玻璃和墙 ----
+
+void function RL_Spot( float x, float y, float z )
+{
+	RLT.spots.append( < x, y, z > )
+}
+
+// 起点、途经点、终点；走不到时为空
+array< vector > function RL_Path( vector a, vector b )
+{
+	NavMesh_FindMeshPath_Result r = NavMesh_FindMeshPath( a, HULL_HUMAN, b )
+	array< vector > out = []
+	if ( !r.pathFound ) return out
+	out.append( a )
+	foreach ( point in r.points ) out.append( point )
+	out.append( b )
+	return out
+}
+
+float function RL_Long( array< vector > path )
+{
+	float far = 0.0
+	for ( int i = 1; i < path.len(); i++ ) far += Distance( path[ i - 1 ], path[ i ] )
+	return path.len() ? far : -1.0
+}
+
+// 第 n 个点到其余各点的路程，走不到为 -1
+void function RL_Treks( int id, int n )
+{
+	string s = "RT" + id + "|"
+	foreach ( q in RLT.spots ) s += int( RL_Long( RL_Path( RLT.spots[ n ], q ) ) ) + ","
+	printt( s )
+}
+
+// 每人一段：编号,到最近对手的路程,接下来该走到的点 x,y,z。取能直接走到的最远一个途经点
+void function RL_Way( int id )
+{
+	string s = "RW" + id
+	foreach ( p in GetPlayerArray_Alive() )
+	{
+		RLInfo v = RL_Info( p )
+		if ( v.out ) continue
+		entity q = null
+		foreach ( e in GetPlayerArray_Alive() )
+		{
+			RLInfo u = RL_Info( e )
+			if ( e.GetTeam() == p.GetTeam() || u.out || u.lane != v.lane ) continue
+			if ( !IsValid( q ) || Distance( p.GetOrigin(), e.GetOrigin() ) < Distance( p.GetOrigin(), q.GetOrigin() ) ) q = e
+		}
+		if ( !IsValid( q ) ) continue
+		array< vector > path = RL_Path( p.GetOrigin(), q.GetOrigin() )
+		if ( path.len() < 2 ) continue
+		vector goal = path[ 1 ]
+		for ( int i = 2; i < path.len() && i < 16; i++ )
+		{
+			if ( Distance( p.GetOrigin(), path[ i ] ) < 40 ) { goal = path[ i ]; continue }
+			if ( TraceHull( p.GetOrigin() + < 0, 0, 20 >, path[ i ] + < 0, 0, 20 >, < -16, -16, 0 >, < 16, 16, 48 >, [ p, q ], TRACE_MASK_PLAYERSOLID, TRACE_COLLISION_GROUP_NONE ).fraction > 0.99 ) goal = path[ i ]
+		}
+		s += format( "|%s,%.0f,%.0f,%.0f,%.0f", p.GetPlayerName().slice( 6 ), RL_Long( path ), goal.x, goal.y, goal.z )
+	}
+	printt( s )
+}

@@ -291,10 +291,12 @@ class Agent(nn.Module):
             self.prime()
         print("restored", path, "新增", sorted(own.keys() - saved.keys()), flush=True)
 
-    def forward(self, pairs, sound, aim, memory, allowed, board=None):
+    def forward(self, pairs, sound, aim, memory, allowed, board=None, place=None):
         logits, value, sight, *_ = self.evaluate(pairs, sound, aim, memory)
         if board is not None:  # 队友的便签
             logits = logits + self.talk.read(*board, sight.detach())
+        if place is not None:  # 整图里怎么走
+            logits = logits + self.trail(place)
         acted, seek = logits.split([sum(ACTED), len(SEEK)], 1)
         logits = torch.cat((acted, seek.masked_fill(~allowed, -1e9)), 1)
         return [Categorical(logits=l) for l in logits.split(HEADS, 1)], value[:, 0]

@@ -112,6 +112,12 @@ class SquadDuel(RealtimeDuel):
                 continue
             seen = [rows[j] for j in me["see"]]
             right, down, far = min((aim(me, f) for f in seen or enemy), key=lambda a: a[2])
+            if not seen and me.get("way"):  # 有路线就沿路线冲过去
+                x, y = (me["way"][k] - me["pos"][k] for k in (0, 1))
+                right = (me["angles"][1] - math.degrees(math.atan2(y, x)) + 180) % 360 - 180
+                step = [max(-12.0, min(12.0, 0.25 * v)) / (COUNT_DEGREES * COUNTS) for v in (right, -me["angles"][0])]
+                self.hands[i].set(["forward", "sprint"] if abs(right) < 45 else ["forward"] if abs(right) < 90 else [], *step)
+                continue
             way, until = self.strafe.get(i, ("left", 0.0))
             if now > until:
                 way, until = self.rng.choice(("left", "right")), now + self.rng.uniform(0.4, 1.0)

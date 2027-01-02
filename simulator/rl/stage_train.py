@@ -20,7 +20,8 @@ from shop import GEAR, GUNS, NAMES, RICH, Shopper, worth
 from squad_env import IDLE
 from squad_task import LIFE, STEADY, dance, facing, settled, side, turned
 from squad_train import BATCH, COUNT, SquadTrainer
-from stages import STAGES, Ladder, Reach, zooms
+from stages import KIND, STAGES, Ladder, Reach, Trek, zooms
+from trail import approach
 from vision import HEIGHT, WIDTH
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "r5r"))
@@ -43,6 +44,7 @@ class StageTrainer(SquadTrainer):
         self.ladder = Ladder(int(os.environ.get("R5C_STAGE", 1)) - 1)
         self.shopper = Shopper()
         self.medic, self.patients, self.scripted = Medic(), [], []
+        self.trek = Trek(float(os.environ.get("R5C_TREK", 0)))
         self.bought, self.orders, self.heard = None, None, {}
         if path := os.environ.get("R5C_ORDERS"):
             from orders import Orders
@@ -167,6 +169,8 @@ class StageTrainer(SquadTrainer):
         if not STAGES[self.index].fight:  # 打药课在两批数据之间单独上
             self.index -= 1
         stage = self.stage = STAGES[self.index]
+        self.roam = stage.wide
+        self.env.scene.want = self.trek.draw(self.rng) if stage.wide else None
         mine = self.round % 2
         self.scripted = [i for i in range(COUNT) if kind == "script" and side(i, COUNT) != mine]
         self.sway = bool(self.rng.random() < stage.sway)
@@ -188,11 +192,12 @@ class StageTrainer(SquadTrainer):
         return gap
 
     def extra(self, old, new):
-        """看见对手时横移加分、站着扣分，横移中打中人多给；整图阶段还没看见人时，朝最近的对手每走近 500 单位 +1。"""
+        """看见对手时横移加分、站着扣分，横移中打中人多给；离得比枪适合的距离远时走近加分；整图阶段还没看见人时，沿真实路线每走近 500 单位 +1，站着不动扣分。"""
         out = np.zeros(COUNT)
         for i, (a, b) in enumerate(zip(old, new)):
             if self.still or a["out"] or b["out"] or b.get("rest"):
                 continue
+            out[i] += approach(a, b, [new[j]["pos"] for j in b["see"]], KIND.get(b["gun"], "步枪机枪")) / 300
             pace = dance(a, b, [new[j] for j in b["see"]])
             if pace is not None:
                 out[i] += (3 if self.stage.sway else 1) * DANCE * (b["time"] - a["time"]) * (2 * pace - 1) + RUN_GUN * pace * (b["dealt"] - a["dealt"]) / 50
@@ -201,9 +206,10 @@ class StageTrainer(SquadTrainer):
             for i, (a, b) in enumerate(zip(old, new)):
                 if a["out"] or b["out"] or b["see"]:
                     continue
-                gaps = [[math.dist(rows[i]["pos"], rows[j]["pos"]) for j in range(COUNT) if (j < 3) != (i < 3) and not new[j]["out"] and not old[j]["out"]] for rows in (old, new)]
-                if gaps[0]:
-                    out[i] = (min(gaps[0]) - min(gaps[1])) / 500
+                if "trek" in a and "trek" in b and abs(a["trek"] - b["trek"]) < 300:  # 沿路线走近；跳变是换了目标
+                    out[i] += (a["trek"] - b["trek"]) / 500
+                if math.dist(a["pos"], b["pos"]) < 40 * (b["time"] - a["time"]):  # 站着不动
+                    out[i] -= 0.5 * (b["time"] - a["time"])
         return out
 
     def after(self, kind, metrics):
@@ -236,6 +242,11 @@ class StageTrainer(SquadTrainer):
             print(f"第 {self.index + 1} 阶段“{self.stage.name}”通过，进入“{STAGES[self.ladder.at].name}”", flush=True)
             if STAGES[self.ladder.at].shop:
                 self.shopper.restart()
+        if self.stage.wide:
+            met = any(r["dealt"] for r in final)
+            metrics.update(met=met, trek=round(self.trek.far()))
+            if kind == "self":
+                self.trek.record(met)
         metrics["grade"] = round(self.ladder.mean(), 2)
         metrics["body"] = np.mean(self.paces, 0).round(2).tolist() if self.paces else None  # 看得见对手时：横移快慢、蹲的比例、离地的比例
 

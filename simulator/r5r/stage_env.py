@@ -55,6 +55,7 @@ class Arena:
         self.rcon, self.ids, self.rng = Rcon(str(Path(folder) / "rcon.sock")), itertools.count(1), random.Random(11)
         self.lanes = [0] * COUNT
         self.load()
+        self.want = None  # 整图阶段两队相隔的路程；None 为从两端出生
         self.wait()
         self.rcon.script("RL_Train(true)")
 
@@ -62,6 +63,20 @@ class Arena:
         data = json.loads((HERE / "sightlines.json").read_text())  # 前 8 个是 PADS，其余为实测站得住的点
         self.spots, self.sees = data["spots"], {tuple(p) for p in data["see"]}
         self.pairs = [(math.dist(self.spots[a], self.spots[b]), a, b) for a, b in self.sees]
+
+        self.treks = json.loads((HERE / "treks.json").read_text())  # 各点之间绕路走的路程，见 treks.py
+        safe = [k for k, p in enumerate(self.spots) if p[2] > 0 and not any(math.dist(p[:3], q[:3]) < 30 for q in self.spots[:k])]  # 中间的低槽有货运传送带，碰到就死
+        self.mates = {k: [j for j in safe if j != k and (min(j, k), max(j, k)) in self.sees and 60 < math.dist(self.spots[j], self.spots[k]) < 450] for k in safe}
+        self.camps = [k for k in safe if len(self.mates[k]) >= 2]
+
+    def ways(self):
+        """每人 (到最近对手的路程, 接下来该走到的点)，没有的不在里面。"""
+        tag = f"RW{next(self.ids)}"
+        self.rcon.script(f"RL_Way({tag[2:]})")
+        for line in self.rcon.lines(0.5):
+            if line.startswith(tag + "|"):
+                return {int(f[0]) - 1: (float(f[1]), [float(v) for v in f[2:5]]) for f in (p.split(",") for p in line.strip().split("|")[1:])}
+        return {}
 
     def wait(self, seconds=150):
         """等开场倒计时结束（比赛阶段 4）。倒计时里购买菜单本来就开着，操作也被锁住。"""
@@ -182,12 +197,28 @@ class Arena:
                 self.put(i, k + 1, x, y, z + 1, math.degrees(math.atan2(ty - y, tx - x)) + turn, guns[i])
         return guns, facts
 
+    def deal_trek(self, guns):
+        """两队各聚在一处，路程约为 self.want。朝向大致对着对手，偏 60° 以内。"""
+        rng = self.rng
+        pairs = [(a, b) for a in self.camps for b in self.camps if 0.85 * self.want <= self.treks[a][b] <= 1.15 * self.want and math.dist(self.spots[a], self.spots[b]) > 500 and all(sum(math.dist(self.spots[s], self.spots[p]) < math.dist(self.spots[s], self.spots[q]) for s in self.mates[p]) >= 2 for p, q in ((a, b), (b, a)))]
+        a, b = rng.choice(pairs)
+        nearer = lambda s, own, other: math.dist(self.spots[s], self.spots[own]) < math.dist(self.spots[s], self.spots[other])
+        for team, (here, there) in enumerate(((a, b), (b, a))):
+            (x, y, *_), (tx, ty, *_) = self.spots[here], self.spots[there]
+            own = [s for s in self.mates[here] if nearer(s, here, there)]  # 离自己这边更近的点，两队不会混在一起
+            for k, s in enumerate((here, *rng.sample(own, 2))):
+                px, py, z, *_ = self.spots[s]
+                self.put(k + 3 * team, 1, px, py, z + 1, math.degrees(math.atan2(ty - y, tx - x)) + rng.uniform(-60, 60), guns[k + 3 * team])
+        return self.treks[a][b]
+
     def deal(self, stage, guns):
         """按阶段摆人。返回两队距离。"""
         rng = self.rng
         gap = rng.uniform(*stage.gap)
         turn = lambda: rng.choice((-1, 1)) * rng.uniform(*stage.spread)
         if stage.wide:
+            if self.want:
+                return self.deal_trek(guns)
             flip = rng.random() < 0.5
             for i in range(COUNT):
                 x, y, z, yaw = ENDS[(i // 3) ^ flip]
@@ -250,10 +281,14 @@ class StageEnv(SquadDuel):
         return rows
 
     def watch(self):
-        benched = set()
+        benched, asked = set(), 0.0
         try:
             while not self.over.is_set():
                 rows = self.note(self.scene.read())
+                if self.stage.wide and time.monotonic() - asked > 0.25:
+                    asked, self.routes = time.monotonic(), self.scene.ways()
+                for i, (far, spot) in self.routes.items():
+                    rows[i]["trek"], rows[i]["way"] = far, spot
                 mark = time.monotonic()
                 for hand, r in zip(self.hands, rows):
                     if not r["out"]:
@@ -303,6 +338,7 @@ class StageEnv(SquadDuel):
             hand.anchor(r["angles"])
         self.start = rows[0]["time"]
         self.history = [(time.monotonic(), self.note(rows))]
+        self.routes = {}
         self.over.clear()
         self.watcher = threading.Thread(target=self.watch, daemon=True)
         self.watcher.start()

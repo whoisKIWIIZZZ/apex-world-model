@@ -27,6 +27,7 @@ from seek import Lead
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
 from squad_task import DEADLINE, LIFE, OVERVIEW, aims, astray, ending, facing, left, moment, group, outcome, overview, settled, side, struck, winner
+from trail import PLACE, SPAN, Trail, lesson, place
 from talk import EVERY, FACTS, MATES, SLOT, Board, Talk
 from torch import nn
 from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
@@ -54,8 +55,19 @@ SIDE = {m: k % 2 for k, m in enumerate(SWAY)}
 class SquadTrainer(base.Trainer):
     def __init__(self, env, encoder):
         super().__init__(env, encoder)
+        self.roam = False  # 整图阶段：要自己走到对手那里
+        torch.manual_seed(42)
+        for agent in (self.agent, self.initial):
+            agent.trail = Trail(sum(base.HEADS)).cuda()
+        if (saved := os.environ.get("R5C_RESUME")) and Path(saved).exists():
+            if old := {k[6:]: v for k, v in torch.load(saved, weights_only=True, map_location="cuda").items() if k.startswith("trail.")}:
+                self.agent.trail.load_state_dict(old)
+        self.initial.trail.load_state_dict(self.agent.trail.state_dict())
+        self.walker = torch.optim.Adam(self.agent.trail.parameters(), 1e-3)
+        self.places = torch.zeros((CAPACITY, PLACE), device="cuda")
+        self.bases = torch.zeros((CAPACITY, sum(base.HEADS)), device="cuda")  # 加上走路修正之前的打分
+        self.walks = deque(maxlen=30)  # 老师的示范：(处境, 原来的打分, 各动作头该选什么)
         if TALK:
-            torch.manual_seed(42)
             for agent in (self.agent, self.initial):
                 agent.talk = Talk(GRID[2], sum(base.HEADS)).cuda()
             if (saved := os.environ.get("R5C_RESUME")) and Path(saved).exists():
@@ -99,7 +111,7 @@ class SquadTrainer(base.Trainer):
                 slots = slots.index_put(have.nonzero(as_tuple=True), self.write(self.agent, who[have]))
             board = self.facts[now], slots
         pair = torch.stack((self.bank[old], self.bank[now]), 1)
-        heads, _ = self.agent(pair, self.sounds[now], self.zooms[now], self.memories[now], self.allowed[now], board)
+        heads, _ = self.agent(pair, self.sounds[now], self.zooms[now], self.memories[now], self.allowed[now], board, self.places[now] if (self.places[now, 0] > 0).any() else None)
         return heads, self.judge(self.states[now])[:, 0]
 
     def write(self, agent, at):
@@ -111,6 +123,38 @@ class SquadTrainer(base.Trainer):
 
     def notes(self, now):
         return (self.facts[now].clone(), self.slots[now].clone()) if TALK else ()
+
+    @torch.no_grad()
+    def travel(self, kind, mine, at, out, rows, yaws, sees):
+        """整图里眼前没有敌人时，把怎么走的修正加到动作打分上。"""
+        n, history = len(out), self.env.history
+        self.bases[at : at + n] = torch.tensor(out[:, :-4], device="cuda", dtype=torch.float32)
+        start, then = history[0][1], next((r for t, r in reversed(history) if t <= history[-1][0] - SPAN), history[0][1])
+        where = [place(r, start[i], then[i], yaws[i], not sees[i] and not r["out"], r["time"] - start[i]["time"]) for i, r in enumerate(rows)]
+        self.places[at : at + n] = torch.tensor(where, device="cuda", dtype=torch.float32)
+        for s in (0, 1):
+            part = slice(s * EACH, (s + 1) * EACH)
+            agent = self.agent if s == mine or kind in ("self", "script") else self.initial if kind == "first" else self.past
+            out[part, :-4] += agent.trail(self.places[at + part.start : at + part.stop]).cpu().numpy()
+        return out
+
+    def follow(self):
+        """跟老师学走路：只改走路那部分，不碰瞄准和开火。返回各动作头与老师一致的比例（学之前测）。"""
+        if not self.walks:
+            return None
+        at, before, goal = (torch.cat(x) for x in zip(*self.walks))
+        sizes, rate = base.HEADS, None
+        for step in range(300):
+            ids = torch.randint(len(at), (1024,), device="cuda") if step else torch.arange(len(at) - len(self.walks[-1][0]), len(at), device="cuda")
+            parts = (before[ids] + self.agent.trail(at[ids])).split(sizes, 1)
+            if not step:
+                rate = [round((p.argmax(1) == goal[ids, k]).float().mean().item(), 2) for k, p in enumerate(parts)]
+                continue
+            loss = sum(nn.functional.cross_entropy(p, goal[ids, k]) for k, p in enumerate(parts))
+            self.walker.zero_grad(set_to_none=True)
+            loss.backward()
+            self.walker.step()
+        return rate
 
     @torch.no_grad()
     def consult(self, kind, mine, at, out, k):
@@ -215,6 +259,12 @@ class SquadTrainer(base.Trainer):
                 self.zooms[at : at + n, 1] -= torch.tensor([x.rate() * self.lead for x in leads], device="cuda", dtype=torch.float32)
             self.memories[at : at + n] = torch.tensor([m.recall(y) for m, y in zip(minds, yaws)], device="cuda", dtype=torch.float32)
             out = self.infer(kind, mine, old, at).float().cpu().numpy().astype(np.float64)
+            self.places[at : at + n] = 0
+            sees = out[:, -3] > 0.5
+            if self.roam:  # 队友的位置一直显示在画面上：那个方向上的人不当敌人
+                for i in range(n):
+                    spot = views[i][1] - out[i, -2]
+                    sees[i] &= not any(abs((math.degrees(math.atan2(rows[j]["pos"][1] - rows[i]["pos"][1], rows[j]["pos"][0] - rows[i]["pos"][0])) - spot + 180) % 360 - 180) < max(4.0, 1500 / max(1.0, math.dist(rows[i]["pos"], rows[j]["pos"]))) for j in group(rows, i, True) if j != i and not rows[j]["out"])
             if TALK:
                 clock = time.monotonic()
                 board["mates"] = [[] if side(i, n) == muted else [j for j in group(rows, i, True) if j != i] for i in range(n)]
@@ -223,10 +273,11 @@ class SquadTrainer(base.Trainer):
                     out = self.consult(kind, mine, at, out, k)
                 else:
                     self.facts[at : at + n], self.slots[at : at + n], self.writers[at : at + n] = 0, 0, -1
+            if self.roam:
+                out = self.travel(kind, mine, at, out, rows, yaws, sees)
             marks.append(time.monotonic())
             out, (_, sight, yaw, stage) = out[:, :-4], out[:, -4:].T
-            sees = sight > 0.5
-            allowed = np.array([m.allowed(s) for m, s in zip(minds, sees)])
+            allowed = np.array([[True] * len(SEEK) if self.roam and not s else m.allowed(s) for m, s in zip(minds, sees)])
             self.allowed[at : at + n] = torch.from_numpy(allowed).cuda()
             out[:, -len(SEEK) :][~allowed] = -1e9
             acts, logps = draw(self.rng, out)
@@ -242,7 +293,7 @@ class SquadTrainer(base.Trainer):
             held[sees, 5] = 0
             held[self.hip, 4] = 0
             sent = np.where(np.array(living)[:, None], held, neutral)
-            busy = self.assist(k, rows, sight, living, sent)
+            busy = self.assist(k, rows, np.where(sees, sight, 0) if self.roam else sight, living, sent)
             env.act(sent.tolist(), k, stage == 2)
             if kind == "script":
                 env.script([i for i in range(n) if i not in learn])
@@ -306,6 +357,7 @@ class SquadTrainer(base.Trainer):
         """回合后补上监督、全局状态和价值。返回 [只有队友在画面里时误认成敌人的比例, 敌人在时漏看的比例, 画面里没人却以为看见敌人的比例]。"""
         alone, missed, ghosts = [], [], []
         ready = self.env.recoil(times[-1])
+        spots_of = self.places.cpu().numpy() if self.roam else None
         for i, t in enumerate(tracks):
             act = np.array(t["act"]).reshape(-1, 6)
             turn = np.stack([np.array(TURNS[h])[act[:, h + 1]] for h in (0, 1)], 1)
@@ -315,7 +367,8 @@ class SquadTrainer(base.Trainer):
             t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
             t["label"], t["bearing"], t["goods"], t["off"], t["high"], t["hurt"], t["miss"], views = [], [], [], [], [], [], [], []
             t["reward"] = list(np.array(t["reward"]) - SWITCH * np.abs(np.diff(act[:, 4], prepend=act[:1, 4])))
-            for n, ((stamp, view, (zoom, _, owed), saw), chosen) in enumerate(zip(t.pop("note"), act)):
+            walks = []
+            for n, ((stamp, view, (zoom, ahead, owed), saw), chosen) in enumerate(zip(t.pop("note"), act)):
                 focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
                 if ready:  # 后坐力抬高的是镜头，服务端的视角里没有
                     view = tuple(a + b for a, b in zip(view, self.env.kick(i, stamp)))
@@ -332,6 +385,8 @@ class SquadTrainer(base.Trainer):
                 t["bearing"].append(toward)
                 t["hurt"].append(struck(history, times, stamp, i))
                 rows = moment(history, times, stamp)
+                if self.roam and spots_of[t["now"][n]][0] and (do := lesson(rows[i], (view[0] + owed, view[1] - ahead), spots_of[t["now"][n]][11] > 0, ACTIONS[0], TURNS, SEEK)):
+                    walks.append((t["now"][n], do))
                 t["goods"].append((0.0, 0.0, 0.0, 2, 0.0, 2 + (rows[i]["clip"] > 0)))
                 views.append(overview(rows, i, self.env.start))
                 if best[2]:
@@ -340,6 +395,9 @@ class SquadTrainer(base.Trainer):
                     alone.append(saw > 0.5)
                 else:
                     ghosts.append(saw)
+            if walks:
+                at = torch.tensor([w[0] for w in walks], device="cuda")
+                self.walks.append((self.places[at].clone(), self.bases[at].clone(), torch.tensor([w[1] for w in walks], device="cuda")))
             if views:
                 states = torch.tensor(views, device="cuda", dtype=torch.float32)
                 self.states[torch.tensor(t["now"], device="cuda")] = states
@@ -365,6 +423,7 @@ class SquadTrainer(base.Trainer):
     def update(self, tracks):
         row = super().update(tracks)
         row["hit_side"] = self.hit_side
+        row["follow"] = self.follow()  # 与走路老师一致的比例：移动、水平、垂直、扳机、开镜、大转身
         row["gpu_gb"] = [round(f() / 2**30, 1) for f in (torch.cuda.memory_allocated, torch.cuda.memory_reserved)]  # 实际在用、向显卡占着的
         torch.cuda.empty_cache()  # 每批大小不同，碎片会越攒越多
         row["stage"] = f"{EACH}v{EACH}"

@@ -46,8 +46,8 @@ PLAYLIST='''		fs_snd
 			} } }
 		}
 '''
-API="RL_Train RL_Hold RL_Put RL_Out RL_Shop RL_Close RL_Rows RL_Ground RL_Clear RL_Drive RL_Hurt RL_Stock".split()
-STORE="\nstruct RLInfo\n{\n	bool out = false\n	int lane = 0\n	float dealt = 0.0\n	float taken = 0.0\n	int downs = 0\n}\n\nstruct\n{\n	bool on = false\n	table< entity, RLInfo > info\n} RLT\n\n"
+API="RL_Train RL_Hold RL_Put RL_Out RL_Shop RL_Close RL_Rows RL_Ground RL_Clear RL_Drive RL_Hurt RL_Stock RL_Spot RL_Treks RL_Way".split()
+STORE="\nstruct RLInfo\n{\n	bool out = false\n	int lane = 0\n	float dealt = 0.0\n	float taken = 0.0\n	int downs = 0\n}\n\nstruct\n{\n	bool on = false\n	table< entity, RLInfo > info\n	array< vector > spots\n} RLT\n\n"
 SERVER=[
  # 训练模式下比赛循环原地等待
  ("	while( Time() <= FS_SND.endTime )\n	{\n		AttackersAlive = ","	while( Time() <= FS_SND.endTime )\n	{\n		if( RL_Hold() )\n		{\n			wait 0.1\n			continue\n		}\n		AttackersAlive = "),

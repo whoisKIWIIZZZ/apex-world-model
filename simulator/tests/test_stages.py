@@ -216,6 +216,61 @@ class Talking(unittest.TestCase):
         self.assertGreater((guess.argmax(1) == secret).float().mean().item(), 0.95)
 
 
+class Walking(unittest.TestCase):
+    MOVES = ((), ("forward",), ("forward", "left"), ("forward", "right"), ("forward", "sprint"))
+    TURNS, SEEKS = [[0, -3, 3, -9, 9], [0, -3, 3]], (0, -15, 15, -40, 40, -90, 90)
+
+    def test_teacher_turns_then_sprints(self):
+        from trail import lesson
+
+        do = lambda way, view=(0.0, 0.0), stuck=False: lesson(dict(pos=[0, 0, 0], way=way, clip=5), view, stuck, self.MOVES, self.TURNS, self.SEEKS)
+        self.assertEqual(do([500, 0, 0]), (4, 0, 0, 3, 0, 0))  # 正前方：冲刺
+        self.assertEqual(do([0, 500, 0])[5], 5)  # 在左边 90°：左转
+        self.assertEqual(do([500, -123, 0])[1], 4)  # 偏右 14°：慢慢修正
+        self.assertEqual(do([500, 0, 0], (30.0, 0.0))[2], 1)  # 低着头：抬起来
+        self.assertEqual(do([500, -87, 0], stuck=True)[0], 3)
+        self.assertIsNone(do(None))
+
+    def test_only_moves_when_nobody_in_sight(self):
+        import torch
+        from trail import PLACE, Trail, place
+
+        me, trail = dict(pos=[0, 0, 0], time=9.0), Trail(5)
+        torch.nn.init.ones_(trail.net[-1].weight)
+        at = [place(me, dict(me, time=0.0), dict(me, time=8.3), 0, clear, 9.0) for clear in (True, False)]
+        self.assertEqual([len(a) for a in at], [PLACE, PLACE])
+        self.assertEqual(at[0][11], 1.0)  # 没走动
+        got = trail(torch.tensor(at)).abs().sum(1)
+        self.assertGreater(got[0].item(), 0)
+        self.assertEqual(got[1].item(), 0)
+
+    def test_closes_in_only_to_gun_range(self):
+        from trail import approach
+
+        at = lambda x: dict(pos=[x, 0, 0])
+        self.assertEqual(approach(at(0), at(50), [[600, 0, 0]], "手枪冲锋枪"), 50)
+        self.assertEqual(approach(at(0), at(50), [[600, 0, 0]], "狙击枪"), 0)
+        self.assertEqual(approach(at(50), at(0), [[600, 0, 0]], "手枪冲锋枪"), -50)
+        self.assertEqual(approach(at(0), at(50), [], "手枪冲锋枪"), 0)
+
+    def test_camps_at_every_distance(self):
+        from stage_env import Arena
+        from stages import Trek
+
+        arena, trek = Arena.__new__(Arena), Trek()
+        arena.rng, arena.lanes, put = random.Random(3), [0] * 6, {}
+        arena.load()
+        arena.put = lambda i, lane, x, y, z, yaw, gun=None: put.__setitem__(i, (x, y, z))
+        for k in range(11):
+            arena.want = Trek(k / 10).far()
+            for _ in range(5):
+                self.assertLess(abs(arena.deal_trek(["g"] * 6) / arena.want - 1), 0.16)
+                self.assertEqual(len(set(put.values())), 6)
+        for _ in range(8):
+            trek.record(True)
+        self.assertEqual(trek.level, 0.1)
+
+
 class Healing(unittest.TestCase):
     def test_remedy(self):
         from medic import remedy

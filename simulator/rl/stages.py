@@ -58,6 +58,33 @@ class Reach:
         return sum(self.level.values()) / len(self.level)
 
 
+class Trek:
+    """整图阶段两队相隔多远（路程）。八回合里有六成打起来就拉远一档，不到两成半就拉近；最远时一半回合从两端出生。"""
+
+    NEAR, FAR, STEP, GAMES = 700.0, 7900.0, 0.1, 8
+
+    def __init__(self, level=0.0):
+        self.level, self.games = level, deque(maxlen=self.GAMES)
+
+    def far(self):
+        return self.NEAR * (self.FAR / self.NEAR) ** self.level
+
+    def draw(self, rng):
+        """rng 为 numpy 生成器。None 表示从两端出生。"""
+        if self.level >= 1 and rng.random() < 0.5:
+            return None
+        return self.far() * (1.0 if rng.random() < 0.7 else float(rng.uniform(0.4, 1.0)) if self.level > 0.3 else 1.0)
+
+    def record(self, met):
+        self.games.append(met)
+        if len(self.games) == self.GAMES:
+            mean = sum(self.games) / self.GAMES
+            step = self.STEP if mean >= 0.6 else -self.STEP if mean < 0.25 else 0
+            if step:
+                self.level = round(min(1.0, max(0.0, self.level + step)), 2)
+                self.games.clear()
+
+
 @dataclass(frozen=True)
 class Stage:
     name: str
