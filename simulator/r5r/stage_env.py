@@ -15,6 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "linux"), str(HERE.parent / "rl"), str(HERE.parent)]
+from kick import Kick  # noqa: E402
 from rcon import Rcon  # noqa: E402
 from clients import Client  # noqa: E402
 from duel_env import CHECK_EVERY, Hands  # noqa: E402
@@ -214,6 +215,16 @@ class StageEnv(SquadDuel):
         self.history, self.watcher, self.error = [], None, None
         self.over = threading.Event()
         self.rng, self.strafe = random.Random(5), {}
+        logs = os.environ.get("R5C_LOGS")  # 客户端日志的目录，里面每个会话一个子目录
+        self.kick, self.late = Kick(logs, COUNT) if logs else None, 0
+
+    def recoil(self, until):
+        if not self.kick:
+            return False
+        if not self.kick.wait(until):
+            self.late += 1
+            print("后坐力日志没到齐，第", self.late, "次", flush=True)
+        return True
 
     def note(self, rows):
         """本场地已分出胜负的人不再收集数据。"""

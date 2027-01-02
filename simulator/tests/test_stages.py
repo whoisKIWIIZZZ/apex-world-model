@@ -1,12 +1,16 @@
 import random
 import sys
+import tempfile
+import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "rl"), str(ROOT)]
-from squad_task import ending, foes, outcome, settled  # noqa: E402
-from stages import STAGES, WINDOW, Ladder  # noqa: E402
+sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "r5r"), str(ROOT)]
+from kick import Kick  # noqa: E402
+from squad_task import aims, ending, foes, outcome, settled  # noqa: E402
+from stages import STAGES, WINDOW, Ladder, zooms  # noqa: E402
 
 
 def row(lane, out=False, dealt=0, taken=0):
@@ -34,6 +38,42 @@ class Lanes(unittest.TestCase):
         got = ending(self.rows)
         self.assertEqual((got[0], got[3], got[2], got[5]), (10, -10, -10, 10))
         self.assertEqual(got[1], -10)
+
+
+class Recoil(unittest.TestCase):
+    def test_reads_camera_offset_from_client_log(self):
+        now, mono = time.time(), time.monotonic()
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a").mkdir()
+            stamp = lambda t: datetime.fromtimestamp(now + t).isoformat(sep=" ", timespec="milliseconds")
+            (Path(folder) / "a" / "script.log").write_text(
+                f"[{stamp(0)}] [1.0] Script(C):RV2|0|0\n[{stamp(0.1)}] [1.1] Script(C):RV2|-4.0|1.0\n[{stamp(0.2)}] [1.2] Script(C):RV2|-1e-05"
+            )
+            new = Path(folder) / "a" / "script.log"
+            text = new.read_text()
+            new.write_text(old := f"[{stamp(9)}] [1.0] Script(C):RV2|50|50\n")
+            kick = Kick(folder, 2)
+            new.write_text(old + text)
+            kick.poll()
+        pitch, yaw = kick(1, mono + 0.05 + 0.04)
+        self.assertAlmostEqual(pitch, -2.0, delta=0.15)
+        self.assertAlmostEqual(yaw, 0.5, delta=0.05)
+        self.assertEqual(kick(0, mono), (0.0, 0.0))
+        self.assertEqual(len(kick.times[1]), 2)  # 没写完的行留到下次
+
+    def test_recoil_and_crouching_move_the_label_down(self):
+        def rows(up):
+            base = dict(row(1), angles=[0.0, 0.0], clip=5, left=150)
+            me = dict(base, pos=[0.0, 0.0, 0.0], eye=[0.0, 0.0, 60.0], see=[1])
+            return [me, dict(base, pos=[400.0, 0.0, 0.0], eye=[400.0, 0.0, up])]
+
+        v = lambda up, pitch: aims([(0.0, rows(up)), (1.0, rows(up))], [0.0, 1.0], 0.5, 0, (pitch, 0.0), 183.5, 2)[0][1]
+        self.assertGreater(v(32.0, 0.0), v(60.0, 0.0))  # 画面里向下为正
+        self.assertGreater(v(60.0, -8.0), v(60.0, 0.0) + 20)
+
+    def test_shotguns_gain_nothing_from_scopes(self):
+        self.assertFalse(zooms("mp_weapon_mastiff"))
+        self.assertTrue(zooms("mp_weapon_r97"))
 
 
 class Steps(unittest.TestCase):

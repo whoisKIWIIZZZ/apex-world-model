@@ -13,6 +13,7 @@ LIFE = float(os.environ.get("R5C_LIFE", 200))
 DEADLINE = 20.0
 SHARE = 0.7  # 奖励里全队平均所占比例，其余是个人的
 STEADY = 10
+CHEST = 0.65  # 瞄准点在脚底到眼睛的几成高
 AHEAD = 0.05  # 自己的位置由客户端预测，比服务端记录早约一个时钟
 MATES, FOES = 2, 3  # 全局状态按 3v3 留位置，人少时补零
 
@@ -122,7 +123,10 @@ def aims(history, times, t, i, view, focal, scale):
     me = rows[i]
 
     def mark(j, visible):
-        return label(dict(target=rows[j]["pos"], eye=eye, view=view, angles=view, visible=visible, clip=me["clip"]), focal, scale)
+        # label 对准脚底上方 40，那是站着的胸口；蹲下时眼睛才 32 高，按眼睛高度换算
+        x, y, z = rows[j]["pos"]
+        z += CHEST * (rows[j]["eye"][2] - z) - 40
+        return label(dict(target=(x, y, z), eye=eye, view=view, angles=view, visible=visible, clip=me["clip"]), focal, scale)
 
     alive = foes(rows, i)
     shown = [m for m in (mark(j, True) for j in me["see"] if j in alive) if m[2]]

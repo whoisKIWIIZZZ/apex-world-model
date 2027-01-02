@@ -22,6 +22,10 @@ IDLE = [0, 0, 0, 3, 0, 0]  # 什么都不按
 
 
 class SquadDuel(RealtimeDuel):
+    def recoil(self, until):
+        """能不能查到 until 之前的后坐力；能时用 self.kick(第几人, 时刻)。"""
+        return False
+
     def __init__(self, folder, token, size, each):
         """each：每队人数。客户端按编号排序，前一半是甲队，每队多出来的人到场外等。"""
         query = AgentLink(Path(folder) / "server.sock", token)

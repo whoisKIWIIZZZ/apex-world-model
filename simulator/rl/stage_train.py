@@ -20,7 +20,7 @@ from shop import GEAR, GUNS, NAMES, RICH, Shopper, worth
 from squad_env import IDLE
 from squad_task import LIFE, STEADY, facing, settled, side, turned
 from squad_train import BATCH, COUNT, SquadTrainer
-from stages import STAGES, Ladder, Reach
+from stages import STAGES, Ladder, Reach, zooms
 from vision import HEIGHT, WIDTH
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "r5r"))
@@ -180,6 +180,7 @@ class StageTrainer(SquadTrainer):
         self.patients = [Patient(self.medic) for _ in range(COUNT)] if stock and any(map(any, stock)) else []
         gap = self.env.reset(stage, guns, stock, self.reach if stage.far and not (self.bought and self.bought["told"]) else None)
         self.guns = self.env.guns
+        self.hip = [not zooms(g) for g in self.guns]
         return gap
 
     def extra(self, old, new):

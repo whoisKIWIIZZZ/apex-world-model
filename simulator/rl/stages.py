@@ -21,6 +21,11 @@ def scope(gun):
     return power, rise, KIND[gun] == "狙击枪"
 
 
+def zooms(gun):
+    """开镜有没有用。四把霰弹枪腰射和开镜的散布完全相同，开镜只会变慢。"""
+    return KIND.get(gun) != "霰弹枪"
+
+
 class Reach:
     """每类枪目前练到多远。在最远一段八场里有六成分出胜负就再拉远一档（八成五拉远两档），不到两成半就拉近一档。"""
 

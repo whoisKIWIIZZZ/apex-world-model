@@ -76,7 +76,40 @@ SHARED=[("		file.AllMenuElements.append( menuElement  )\n","		if( menuElement.we
  ('GetDataTableAsset( dataTable, i, GetDataTableColumnByName( dataTable, "icon" ) )','CastStringToAsset( GetDataTableString( dataTable, i, GetDataTableColumnByName( dataTable, "icon" ) ) )')]
 # 关菜单后屏蔽视角、等手柄摇杆回中；鼠标等不到放行，会一直转不了头
 # 菜单开着时又开一次会锁两层输入，关一次只解开一层，从此转不了头
-CLIENT=[("bool showSavedWeapons)\n{\n	EmitSoundOnEntity( GetLocalClientPlayer(), \"Music_CharacterSelect_Wattson\" )\n","bool showSavedWeapons)\n{\n	if ( file.isShowingBuyMenu ) FlowstateSND_CustomBuyMenu_Stop()\n	EmitSoundOnEntity( GetLocalClientPlayer(), \"Music_CharacterSelect_Wattson\" )\n"),
+KICK="""
+
+// 后坐力只抬镜头，服务端的视角里没有。逐帧写进日志，训练端算标签时补上
+void function RL_View()
+{
+	float last = 0.0
+	float flushed = 0.0
+	string pad = "RVPAD"
+	for ( int i = 0; i < 90; i++ ) pad += ".........."
+	bool quiet = true
+	while ( true )
+	{
+		WaitFrame()
+		if ( Time() - flushed > 0.5 ) // 日志攒满 4 KB 才落盘
+		{
+			flushed = Time()
+			for ( int i = 0; i < 5; i++ ) printt( pad )
+		}
+		entity p = GetLocalClientPlayer()
+		if ( !IsValid( p ) || !IsAlive( p ) ) continue
+		vector a = p.EyeAngles()
+		vector c = p.CameraAngles()
+		float x = AngleNormalize( c.x - a.x )
+		float y = AngleNormalize( c.y - a.y )
+		bool still = fabs( x ) < 0.02 && fabs( y ) < 0.02
+		if ( still && quiet && Time() - last < 0.1 ) continue
+		quiet = still
+		last = Time()
+		printt( "RV" + p.GetPlayerName().slice( 6 ) + "|" + x + "|" + y )
+	}
+}
+"""
+CLIENT=[("	AddCallback_EntitiesDidLoad( Cl_EntitiesDidLoad )\n","	AddCallback_EntitiesDidLoad( Cl_EntitiesDidLoad )\n	thread RL_View()\n"),
+ ("bool showSavedWeapons)\n{\n	EmitSoundOnEntity( GetLocalClientPlayer(), \"Music_CharacterSelect_Wattson\" )\n","bool showSavedWeapons)\n{\n	if ( file.isShowingBuyMenu ) FlowstateSND_CustomBuyMenu_Stop()\n	EmitSoundOnEntity( GetLocalClientPlayer(), \"Music_CharacterSelect_Wattson\" )\n"),
  ("		HudInputContext inputContext\n		inputContext.keyInputCallback = BuyMenuCleanup_HandleKeyInput\n		inputContext.viewInputCallback = BuyMenuCleanup_HandleViewInput\n		HudInput_PushContext( inputContext )\n","")]
 LOOT=[('healthPickup.lootData = SURVIVAL_Loot_GetLootDataByRef( "snd_bomb" )','healthPickup.lootData = SURVIVAL_Loot_GetLootDataByRef( "health_pickup_health_small" )'),("	healthKitUseOrder.append(eHealthPickupType.SND_BOMB)\n","")]
 USE=[("		if( Gamemode() == eGamemodes.fs_snd && itemName == \"snd_bomb\" || Gamemode() != eGamemodes.fs_snd )\n","		if( itemName != \"\" )\n"),  # 原来在这个模式里打药不扣数量
@@ -96,7 +129,7 @@ def patch(path,changes):
     return (s.replace("\n","\r\n") if crlf else s).encode("utf-8","surrogateescape")
 def overlay(src,players=6):
     api=(Path(__file__).parent/"rl_api.nut").read_bytes()
-    return {V+"_gamemode_snd.nut":patch(src/(V+"_gamemode_snd.nut"),SERVER)+api,V+"cl_gamemode_snd.nut":patch(src/(V+"cl_gamemode_snd.nut"),CLIENT),V+"sh_gamemode_snd.nut":patch(src/(V+"sh_gamemode_snd.nut"),SHARED),
+    return {V+"_gamemode_snd.nut":patch(src/(V+"_gamemode_snd.nut"),SERVER)+api,V+"cl_gamemode_snd.nut":patch(src/(V+"cl_gamemode_snd.nut"),CLIENT)+KICK.encode(),V+"sh_gamemode_snd.nut":patch(src/(V+"sh_gamemode_snd.nut"),SHARED),
             "platform/scripts/vscripts/sh_survival_loot.gnut":patch(src/"platform/scripts/vscripts/sh_survival_loot.gnut",LOOT),
             "platform/scripts/vscripts/sh_networkvars.gnut":patch(src/"platform/scripts/vscripts/sh_networkvars.gnut",VARS),
             "platform/scripts/vscripts/survival_loot.gnut":patch(src/"platform/scripts/vscripts/survival_loot.gnut",DROP),

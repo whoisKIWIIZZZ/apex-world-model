@@ -21,6 +21,7 @@ import torch
 from duel_realtime import (
     ACTED, BACK, BANDS, CAPACITY, GAMMA, HEARD, LAMBDA, RUN, SEEK, SHAKE, TOTAL, TURNS, Encoder, Fast, Memory, draw, masks,
 )  # fmt: skip
+from duel_env import turn_scale
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
 from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, settled, side, winner
@@ -30,6 +31,8 @@ from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
 EACH = int(os.environ.get("R5C_EACH", 2))
 COUNT = 2 * EACH
 GAP = (300.0, 480.0)
+PULL = float(os.environ.get("R5C_PULL", 0))  # 开火且准星偏高时，每往下拉 1° 的奖励；往上同样扣，来回晃得不到好处
+SWITCH = float(os.environ.get("R5C_SWITCH", 0))  # 每开或关一次镜扣多少
 TURN = float(os.environ.get("R5C_SPREAD", 30))  # 出生朝向最多偏多少度
 PAST, SCRIPT = 0.2, 0.15  # 对手是过去的存档、脚本的回合比例
 LONGEST = round(DEADLINE * HZ * COUNT) + 2 * COUNT
@@ -78,6 +81,8 @@ class SquadTrainer(base.Trainer):
         gap = float(self.rng.uniform(*GAP))
         self.env.reset(gap, TURN)
         return gap
+
+    hip = [False] * COUNT  # 谁的枪不需要开镜
 
     def assist(self, k, rows, sight, living, sent):
         """发出动作前的最后一步，可直接改 sent。返回每人的扳机和开镜是否被别的动作占用。"""
@@ -142,6 +147,7 @@ class SquadTrainer(base.Trainer):
             if self.still:
                 held[:, 0], mask[0] = 0, False
             held[sees, 5] = 0
+            held[self.hip, 4] = 0
             sent = np.where(np.array(living)[:, None], held, neutral)
             busy = self.assist(k, rows, sight, living, sent)
             env.act(sent.tolist(), k, stage == 2)
@@ -160,10 +166,10 @@ class SquadTrainer(base.Trainer):
                 t["now"].append(at + i)
                 t["old"].append(old + i)
                 t["act"].append(held[i].copy())
-                heads = mask & np.array((True, held[i, 5] == 0, True, not busy[i], not busy[i], True))
+                heads = mask & np.array((True, held[i, 5] == 0, True, not busy[i], not busy[i] and not self.hip[i], True))
                 t["mask"].append(heads)
                 t["logp"].append(float((logps[i] * heads).sum()))
-                t["note"].append((stamps[i], views[i], zooms[i][0], bool(sees[i])))
+                t["note"].append((stamps[i], views[i], zooms[i], bool(sees[i])))
             k += 1
         env.finish()
         history, times = env.history, [h[0] for h in env.history]
@@ -188,6 +194,8 @@ class SquadTrainer(base.Trainer):
             ads=round(float(np.mean([a[4] for t in tracks for a in t["act"]])), 2),
             returns=[round(sum(t["reward"]), 1) for t in tracks], flips=round(float(np.mean([t["flips"] for t in tracks])), 1),
             fire_deg=[round(float(np.median(t["off"])), 1) if len(t["off"]) >= 5 else None for t in tracks],  # 开火时准星离人多少度
+            fire_high=[round(float(np.median(t["high"])), 1) if len(t["high"]) >= 5 else None for t in tracks],  # 其中偏高多少度
+            switches=round(float(np.mean([np.abs(np.diff([a[4] for a in t["act"]])).mean() * HZ for t in tracks if len(t["act"]) > 1] or [0])), 2),  # 每秒开关镜几次
             loop_ms=pct(loop), parts_ms=np.median(parts, 0).round(1).tolist(),  # 取画面（含等待）、声音和上传、推理、其余
             photon_to_action_ms=pct(age), stale=round(stale / (n * k), 2),
         )  # fmt: skip
@@ -198,6 +206,7 @@ class SquadTrainer(base.Trainer):
     def judge_round(self, tracks, history, times):
         """回合后补上监督、全局状态和价值。返回 [只有队友在画面里时误认成敌人的比例, 敌人在时漏看的比例]。"""
         alone, missed = [], []
+        ready = self.env.recoil(times[-1])
         for i, t in enumerate(tracks):
             act = np.array(t["act"]).reshape(-1, 6)
             turn = np.stack([np.array(TURNS[h])[act[:, h + 1]] for h in (0, 1)], 1)
@@ -205,12 +214,18 @@ class SquadTrainer(base.Trainer):
             t["reward"] = list(np.array(t["reward"]) - SHAKE * np.abs(np.diff(turn, axis=0, prepend=turn[:1])).sum(1))
             way = np.sign(turn[:, 0])
             t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
-            t["label"], t["bearing"], t["goods"], t["off"], views = [], [], [], [], []
-            for (stamp, view, zoom, saw), chosen in zip(t.pop("note"), act):
+            t["label"], t["bearing"], t["goods"], t["off"], t["high"], views = [], [], [], [], [], []
+            t["reward"] = list(np.array(t["reward"]) - SWITCH * np.abs(np.diff(act[:, 4], prepend=act[:1, 4])))
+            for n, ((stamp, view, (zoom, _, owed), saw), chosen) in enumerate(zip(t.pop("note"), act)):
                 focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
+                if ready:  # 后坐力抬高的是镜头，服务端的视角里没有
+                    view = tuple(a + b for a, b in zip(view, self.env.kick(i, stamp)))
                 best, spots, mates, toward = aims(history, times, stamp, i, view, focal, SCALE)
                 if best[2] and chosen[3] == 1:
                     t["off"].append(math.degrees(math.atan(math.hypot(*best[:2]) / focal)))
+                    t["high"].append(high := math.degrees(math.atan(best[1] / focal)))
+                    if (need := high - owed) > 0.3:
+                        t["reward"][n] += PULL * min(turn[n, 1] * turn_scale(zoom), need)
                 t["label"].append((*best, *spots))
                 t["bearing"].append(toward)
                 rows = moment(history, times, stamp)
