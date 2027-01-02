@@ -24,7 +24,7 @@ from duel_realtime import (
 from duel_env import turn_scale
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
-from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, settled, side, struck, winner
+from squad_task import DEADLINE, LIFE, OVERVIEW, aims, astray, ending, facing, left, moment, outcome, overview, settled, side, struck, winner
 from torch import nn
 from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
 
@@ -32,6 +32,7 @@ EACH = int(os.environ.get("R5C_EACH", 2))
 COUNT = 2 * EACH
 GAP = (300.0, 480.0)
 PULL = float(os.environ.get("R5C_PULL", 0))  # 开火且准星偏高时，每往下拉 1° 的奖励；往上同样扣，来回晃得不到好处
+MISS = float(os.environ.get("R5C_MISS", 0))  # 开火时每秒最多扣多少，与准星偏出身体的距离成正比
 SWITCH = float(os.environ.get("R5C_SWITCH", 0))  # 每开或关一次镜扣多少
 TURN = float(os.environ.get("R5C_SPREAD", 30))  # 出生朝向最多偏多少度
 PAST, SCRIPT = 0.2, 0.15  # 对手是过去的存档、脚本的回合比例
@@ -198,6 +199,7 @@ class SquadTrainer(base.Trainer):
             returns=[round(sum(t["reward"]), 1) for t in tracks], flips=round(float(np.mean([t["flips"] for t in tracks])), 1),
             fire_deg=[round(float(np.median(t["off"])), 1) if len(t["off"]) >= 5 else None for t in tracks],  # 开火时准星离人多少度
             fire_high=[round(float(np.median(t["high"])), 1) if len(t["high"]) >= 5 else None for t in tracks],  # 其中偏高多少度
+            miss=[round(float(np.mean(t["miss"])), 2) if len(t["miss"]) >= 5 else None for t in tracks],  # 开火时偏出身体多远，1 为 150 单位以上
             switches=round(float(np.mean([np.abs(np.diff([a[4] for a in t["act"]])).mean() * HZ for t in tracks if len(t["act"]) > 1] or [0])), 2),  # 每秒开关镜几次
             loop_ms=pct(loop), parts_ms=np.median(parts, 0).round(1).tolist(),  # 取画面（含等待）、声音和上传、推理、其余
             photon_to_action_ms=pct(age), stale=round(stale / (n * k), 2),
@@ -217,7 +219,7 @@ class SquadTrainer(base.Trainer):
             t["reward"] = list(np.array(t["reward"]) - SHAKE * np.abs(np.diff(turn, axis=0, prepend=turn[:1])).sum(1))
             way = np.sign(turn[:, 0])
             t["flips"] = float((way[1:] * way[:-1] < 0).mean() * HZ) if len(way) > 1 else 0.0
-            t["label"], t["bearing"], t["goods"], t["off"], t["high"], t["hurt"], views = [], [], [], [], [], [], []
+            t["label"], t["bearing"], t["goods"], t["off"], t["high"], t["hurt"], t["miss"], views = [], [], [], [], [], [], [], []
             t["reward"] = list(np.array(t["reward"]) - SWITCH * np.abs(np.diff(act[:, 4], prepend=act[:1, 4])))
             for n, ((stamp, view, (zoom, _, owed), saw), chosen) in enumerate(zip(t.pop("note"), act)):
                 focal = FOCAL * (1 + (ZOOM_FOCAL - 1) * zoom)
@@ -227,6 +229,9 @@ class SquadTrainer(base.Trainer):
                 if best[2] and chosen[3] == 1:
                     t["off"].append(math.degrees(math.atan(math.hypot(*best[:2]) / focal)))
                     t["high"].append(high := math.degrees(math.atan(best[1] / focal)))
+                    if best[3] != 2:  # 弹匣空了按着扳机不算
+                        t["miss"].append(astray(*best[:2], focal, 300 * 2 ** toward[2]))
+                        t["reward"][n] -= MISS / HZ * t["miss"][-1]
                     if (need := high - owed) > 0.3:
                         t["reward"][n] += PULL * min(turn[n, 1] * turn_scale(zoom), need)
                 t["label"].append((*best, *spots))

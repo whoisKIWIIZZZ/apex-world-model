@@ -156,6 +156,15 @@ def struck(history, times, t, i, lasts=0.6, fades=1.5):
     return -1 if at(t + 0.05) > at(t - fades) else 0
 
 
+def astray(u, v, focal, far, full=150.0):
+    """开火时准星偏出身体多远：在身上为 0，偏出 full 单位及以上为 1，中间成正比。
+
+    u、v 为人的胸口在画面里的位置（像素），far 为到人的距离；身体按半宽 16、半高 32 算。
+    """
+    side, up = (max(0.0, abs(p) / focal * far - half) for p, half in ((u, 16), (v, 32)))
+    return min(1.0, math.hypot(side, up) / full)
+
+
 def dance(a, b, foes, full=120.0):
     """看得见对手时横移得多快：垂直于对手方向的速度，0 为不动，full（单位/秒）以上为 1。看不见时为 None。"""
     dt = b["time"] - a["time"]

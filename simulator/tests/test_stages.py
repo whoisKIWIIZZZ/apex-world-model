@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "rl"), str(ROOT / "r5r"), str(ROOT)]
 from kick import Kick  # noqa: E402
-from squad_task import aims, dance, ending, foes, outcome, settled, struck  # noqa: E402
+from squad_task import aims, astray, dance, ending, foes, outcome, settled, struck  # noqa: E402
 from stages import STAGES, WINDOW, Ladder, zooms  # noqa: E402
 
 
@@ -83,6 +83,13 @@ class Body(unittest.TestCase):
         self.assertAlmostEqual(dance(at(0.0, 0.0, 0.0), at(0.1, 0.0, 6.0), foe), 0.5, delta=0.01)
         self.assertAlmostEqual(dance(at(0.0, 0.0, 0.0), at(0.1, 20.0, 0.0), foe), 0.0)
         self.assertIsNone(dance(at(0.0, 0.0, 0.0), at(0.1, 0.0, 6.0), []))
+
+    def test_misses_cost_in_proportion(self):
+        self.assertEqual(astray(5, 5, 183.5, 400), 0)  # 在身上
+        near, wide = astray(20, 0, 183.5, 400), astray(33, 0, 183.5, 400)
+        self.assertGreater(near, 0)
+        self.assertGreater(wide, 1.5 * near)
+        self.assertEqual(astray(180, 0, 183.5, 400), 1)
 
     def test_struck_fades(self):
         times = [k / 10 for k in range(40)]
