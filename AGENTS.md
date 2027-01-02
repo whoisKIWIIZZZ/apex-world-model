@@ -345,18 +345,21 @@ CPU 是 `schedutil` 调频，轻载时降频，所以锁 60 帧时每帧的 CPU 
   自由漫游没有人机，但只能选大地图。
 - AgentLink 探测函数是否存在时，全局函数可以用“只编译不执行”判断；实体方法不行，写错名字也能编译，执行时会关服。
 
-### R5Reloaded（第 3 赛季，不依赖 R5C，已跑通 1 个客户端）
+### R5Reloaded（第 3 赛季，不依赖 R5C，已跑通 2 个客户端）
 
 自带客户端和专服（2.6.52），与 S31 客户端不通用。规则脚本、播放列表都是本地明文，没有启动白名单；改规则本身还没试过。
 
-- **已验证**：Linux 无显示器，专服 + 1 个离线客户端进入 `fs_dm` 的 `mp_rr_arena_composite`，720p 60 fps，显存约 2.4 GB，
-  移动、转视角、开火有效。多个客户端、脚本读状态、竞技场规则都没试。
+- **已验证**：Linux 无显示器，专服 + 2 个离线客户端进入 `fs_dm` 的 `mp_rr_arena_composite`，720p，每个显存约 2.4 GB，
+  移动、转视角、开火有效，双方都显示 2 人存活。互相看见和造成伤害、脚本读状态、竞技场规则都没试。
 - **下载**：官方 CDN 有带 SHA-256 的清单（`launcher/live_game/checksums.json`），必需 31.5 GB；两个角色字幕文本与清单不符，未见影响。
 - **启动**：专服 `r5apex_ds.exe -noconsole -port 37015 -offline +net_useRandomKey 0 +launchplaylist fs_dm +map <地图>`；
   客户端 `r5apex.exe -offline … +net_useRandomKey 0 +connect …`。`-offline` 是官方参数，没有要求登录 EA。
 - 画面用 DXVK 2.6.2（DX11），取帧仍用 `offscreen_layer`，键鼠仍用 `input_agent.py`。
 - 没有声音设备会在 `xaudio2_6` 里空指针崩溃，必须先起 PulseAudio 空设备。
 - 引擎有单实例锁：专服和每个客户端要用不同的 Wine 前缀，否则后启动的静默退出。
+- **离线身份号**写死在 `gamesdk.dll` 里（9990000，两处），第二个客户端会被当成重复账号拒绝，`platform_user_id` 参数会被覆盖。
+  给每个客户端一个独立游戏目录（其余全是符号链接），只在自己的 `gamesdk.dll` 副本里错开；玩家名写在各自的 `offline_client.cfg`。
+- 帧文件按 `clients.py` 的约定命名后，`viewer.py` 可直接用；键鼠代理每个前缀一个，由一个按 slot 分发的小路由汇总。
 - 密钥默认每次随机，两边都要设 `net_useRandomKey 0`。
 - **127.0.0.1 被引擎当成进程内通道**，不发 UDP。中间放一个 UDP 转发，让客户端连 127.0.0.2，并让专服看到的来源是 127.0.1.x。
   专服回包的源地址是 127.0.0.1，所以转发的套接字不能 `connect`。
