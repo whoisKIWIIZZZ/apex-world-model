@@ -102,7 +102,7 @@ class SquadDuel(RealtimeDuel):
         now = time.monotonic()
         for i in who:
             me = rows[i]
-            enemy = [r for r in rows if r["team"] != me["team"] and not r["out"]]
+            enemy = [r for r in rows if r["team"] != me["team"] and not r["out"] and r.get("lane") == me.get("lane")]
             if me["out"] or not enemy:
                 self.hands[i].set()
                 continue

@@ -1,0 +1,268 @@
+"""R5Reloaded 的训练环境：服务端规则在 rl_api.nut，画面、键鼠、声音与 linux/squad_env.py 相同。
+
+玩家 1–3 是甲队，4–6 是乙队。1v1 阶段三块场地同时各打一场（1 对 4、2 对 5、3 对 6），互相看不见也打不到。
+"""
+
+import itertools
+import math
+import os
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "linux"), str(HERE.parent / "rl"), str(HERE.parent)]
+from rcon import Rcon  # noqa: E402
+from clients import Client  # noqa: E402
+from duel_env import CHECK_EVERY, Hands  # noqa: E402
+from realtime_env import HZ, Camera  # noqa: E402
+from sound import Recorder  # noqa: E402
+from squad_env import SquadDuel  # noqa: E402
+from squad_task import settled  # noqa: E402
+
+COUNT = 6
+TEAMS = (3, 2)
+# 平地中心 (x, y, 地面高度, 半边长)，由 RL_Ground 扫描得到。
+PADS = (
+    (-2000, 3240, 192, 400), (2080, 3160, 192, 320), (2080, 3960, 192, 320), (-2000, 4040, 192, 320),
+    (3600, 2280, 129, 240), (-3280, 2600, 129, 240), (-2320, 1480, 127, 240), (2400, 1480, 127, 240),
+)  # fmt: skip
+APART = ((3, 4, 5, 6, 7), (1, 5, 6, 7), (0, 1, 7))  # 每组内的场地两两看不见
+OPEN = (0, 1, 2, 3)  # 放得下六个人的
+BENCH = (2400, 1480, 127)  # 出局的人去这里站着，以上四块都看不见它
+ENDS = ((-3224, 1380, 140, 0), (3236, 1380, 140, 180))  # 整图时两队的出生点
+GUN = "mp_weapon_r97"
+# 按住不会连发的枪，开火时反复点按
+TAP = {"mp_weapon_" + n for n in ("semipistol", "wingman", "shotgun_pistol", "mastiff", "energy_shotgun", "hemlok", "pdw", "dmr")}
+REST = 4  # 30 Hz 下每 4 步按一次
+
+
+class Arena:
+    """经 RCON 中继调用服务端函数。一回合内只有一个线程使用。"""
+
+    def __init__(self, folder):
+        self.rcon, self.ids, self.rng = Rcon(str(Path(folder) / "rcon.sock")), itertools.count(1), random.Random(11)
+        self.lanes = [0] * COUNT
+        self.wait()
+        self.rcon.script("RL_Train(true)")
+
+    def wait(self, seconds=150):
+        """等开场倒计时结束（比赛阶段 4）。倒计时里购买菜单本来就开着，操作也被锁住。"""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            tag = f"RL{next(self.ids)}|"
+            self.rcon.script(f"RL_State({tag[2:-1]})")
+            for line in self.rcon.lines(1.0):
+                if line.startswith(tag):
+                    if line.split("|")[2] == "4":
+                        return
+                    break
+            time.sleep(0.5)
+        raise RuntimeError("比赛一直没有开始")
+
+    def read(self):
+        """每人一行，顺序为玩家 1–6。回复随服务端的下一个时钟到达，约 20 次/秒。"""
+        for _ in range(3):
+            tag = f"RR{next(self.ids)}|"
+            self.rcon.script(f"RL_Rows({tag[2:-1]})")
+            for line in self.rcon.lines(1.0):
+                if line.startswith(tag):
+                    return self.parse(line)
+                if "SCRIPT ERROR" in line:
+                    raise RuntimeError(line[:300])
+        raise RuntimeError("服务端没有回应")
+
+    def parse(self, line):
+        _, clock, *parts = line.split("|")
+        found = {}
+        for part in parts:
+            f = part.split(",")
+            found[int(f[0])] = f
+        if missing := set(range(1, COUNT + 1)) - set(found):
+            raise RuntimeError(f"玩家 {sorted(missing)} 不在场")
+        rows = []
+        for n in range(1, COUNT + 1):
+            f = found[n]
+            x, y, z, up, pitch, yaw = map(float, f[4:10])
+            clip, dealt, taken, downs, see, near, money = map(int, f[10:17])
+            clip = 1 if f[17].strip() == "mp_weapon_lstar" else clip  # 没有弹匣，不用换弹
+            bits = lambda v: [k - 1 for k in range(1, COUNT + 1) if v >> k & 1]
+            rows.append(dict(
+                time=float(clock), pos=[x, y, z], eye=[x, y, z + up], angles=[pitch, yaw], left=int(f[3]), out=f[2] == "1", team=int(f[1]),
+                dealt=dealt, taken=taken, downs=downs, see=bits(see), near=bits(near), clip=clip, money=money, gun=f[17].strip(), lane=self.lanes[n - 1],
+                health=int(f[18]), shield=int(f[19]), batteries=int(f[20]), kits=int(f[21]),
+            ))  # fmt: skip
+        return rows
+
+    def put(self, i, lane, x, y, z, yaw, gun=GUN):
+        self.lanes[i] = lane
+        self.rcon.script(f'RL_Put({i + 1},{TEAMS[i // 3]},{lane},{x:.0f},{y:.0f},{z + 1},{yaw % 360:.1f},"{gun}")')
+
+    def stock(self, i, batteries, kits):
+        self.rcon.script(f"RL_Stock({i + 1},{batteries},{kits})")
+
+    def hurt(self, i, health, shield):
+        self.rcon.script(f"RL_Hurt({i + 1},{health},{shield})")
+
+    def face_off(self):
+        """标定鼠标延迟时各站一块场地。"""
+        for i in range(COUNT):
+            x, y, z, _ = PADS[i]
+            if i == 4:  # 第 5 块场地朝这个方向几乎没有纹理，画面位移测不准；改站 1 号侧面
+                x, y, z = PADS[0][0], PADS[0][1] + 300, PADS[0][2]
+            self.put(i, i + 1, x, y, z, 0)
+
+    def bench(self, who):
+        x, y, z = BENCH
+        for i in who:
+            self.rcon.script(f"RL_Out({i + 1},{x},{y + 60 * i - 150},{z + 1})")
+
+    def deal(self, stage, guns):
+        """按阶段摆人。返回两队距离。"""
+        rng = self.rng
+        gap = rng.uniform(*stage.gap)
+        turn = lambda: rng.choice((-1, 1)) * rng.uniform(*stage.spread)
+        if stage.wide:
+            flip = rng.random() < 0.5
+            for i in range(COUNT):
+                x, y, z, yaw = ENDS[(i // 3) ^ flip]
+                self.put(i, 1, x + rng.uniform(-20, 20), y + (i % 3 - 1) * 70, z, yaw, guns[i])
+            return abs(ENDS[0][0] - ENDS[1][0])
+        pads = [rng.choice(OPEN)] * 3 if stage.each == 3 else rng.sample(rng.choice(APART), 3)
+        way = rng.uniform(0, 360)  # 两队连线的方向；每块场地另外随机
+        for k in range(3):
+            x, y, z, half = PADS[pads[k]]
+            if stage.each == 1:
+                way = rng.uniform(0, 360)
+            c, s = math.cos(math.radians(way)), math.sin(math.radians(way))
+            reach = min(gap / 2, half / max(abs(c), abs(s)) - 20)
+            aside = (k - 1) * 90 if stage.each == 3 else rng.uniform(-30, 30)
+            for team in (0, 1):
+                sign = -1 if team == 0 else 1
+                px, py = x + sign * reach * c - aside * s, y + sign * reach * s + aside * c
+                px, py = (min(max(v, m - half), m + half) for v, m in ((px, x), (py, y)))
+                i = k + 3 * team
+                self.put(i, 1 if stage.each == 3 else k + 1, px, py, z, way + (0 if team == 0 else 180) + turn(), guns[i])
+        return gap
+
+
+class StageEnv(SquadDuel):
+    def __init__(self, folder, size):
+        self.folder = Path(folder)
+        self.scene = Arena(folder)
+        self.clients = [Client(folder, n) for n in range(1, COUNT + 1)]
+        self.hands = [Hands(c, max(1, 60 // HZ)) for c in self.clients]
+        self.cameras = [Camera(c, size) for c in self.clients]
+        self.ears = [Recorder(folder, n) for n in range(1, COUNT + 1)]
+        self.size, self.count, self.round = size, COUNT, 0
+        self.frames = [0] * COUNT
+        self.owed = [[0.0, 0.0] for _ in range(COUNT)]
+        self.due, self.beat, self.beats = 0.0, self.folder / "training", 0
+        self.history, self.watcher, self.error = [], None, None
+        self.over = threading.Event()
+        self.rng, self.strafe = random.Random(5), {}
+
+    def note(self, rows):
+        """本场地已分出胜负的人不再收集数据。"""
+        for i, r in enumerate(rows):
+            r["rest"] = bool(settled(rows, i))
+        return rows
+
+    def watch(self):
+        benched = set()
+        try:
+            while not self.over.is_set():
+                rows = self.note(self.scene.read())
+                mark = time.monotonic()
+                for hand, r in zip(self.hands, rows):
+                    if not r["out"]:
+                        hand.correct(mark, r["angles"])
+                self.history.append((mark, rows))
+                if all(r["rest"] for r in rows) or rows[0]["time"] - self.start >= self.stage.deadline:
+                    self.over.set()
+                elif self.stage.each > 1 and (new := {i for i, r in enumerate(rows) if r["out"]} - benched):
+                    self.scene.bench(new)
+                    benched |= new
+        except Exception as exc:
+            self.error = exc
+            self.over.set()
+
+    def reset(self, stage, guns, stock=None):
+        """stock 为每人带的 (大电, 大药)。"""
+        if self.round % CHECK_EVERY == 0:
+            self.calibrate()
+        self.release()
+        self.taps = ()
+        self.owed = [[0.0, 0.0] for _ in self.hands]
+        self.round += 1
+        self.stage, self.guns = stage, guns
+        gap = self.scene.deal(stage, guns)
+        for i, have in enumerate(stock or [(0, 0)] * COUNT):
+            self.scene.stock(i, *have)
+        time.sleep(0.8)
+        rows = self.scene.read()
+        for hand, r in zip(self.hands, rows):
+            if r["out"] or r["left"] < 150 or (r["clip"] <= 0 and r["gun"] == GUN):
+                raise RuntimeError(f"对战初始状态异常：{r}")
+            hand.anchor(r["angles"])
+        self.start = rows[0]["time"]
+        self.history = [(time.monotonic(), self.note(rows))]
+        self.over.clear()
+        self.watcher = threading.Thread(target=self.watch, daemon=True)
+        self.watcher.start()
+        self.due = time.monotonic()
+        return gap
+
+    def act(self, actions, k, armed=(True,) * COUNT):
+        if k % REST >= REST // 2:  # 松开扳机（动作 3 为不按）
+            actions = [[*a[:3], 3, *a[4:]] if a[3] == 1 and g in TAP else a for a, g in zip(actions, self.guns)]
+        super().act(actions, k, armed)
+
+    def tap(self, keys):
+        """每人点按一个键（None 为不按）。按下后至少跨过两帧。"""
+        for c, k in zip(self.clients, keys):
+            c.act([k] if k else [])
+        time.sleep(0.07)
+        for c in self.clients:
+            c.act([])
+        time.sleep(0.12)
+
+    def buy(self, money, lists):
+        """发钱、打开真正的购买菜单，用数字键逐件买（类别、第几个，买完按 E 回到类别）。返回买完后每人的状态。
+
+        lists 为每人要买的 [(类别, 第几个), …]。不存在的格子会让客户端脚本报错掉线，所以只接受菜单里有的。"""
+        self.release()
+        self.beat.touch()
+        for i, m in enumerate(money):
+            self.scene.rcon.script(f"RL_Shop({i + 1},{int(m)})")
+        time.sleep(0.45)
+        for n in range(max(map(len, lists))):
+            if n:
+                self.tap(["E" if len(l) > n else None for l in lists])
+            for k in (0, 1):
+                self.tap([str(l[n][k]) if len(l) > n else None for l in lists])
+        time.sleep(0.15)
+        rows = self.scene.read()
+        for i in range(COUNT):
+            self.scene.rcon.script(f"RL_Close({i + 1})")
+        time.sleep(0.2)
+        return rows
+
+    def ward(self):
+        """单独练打药：六人各占一块场地，随机受伤，各有两份大电、大药。"""
+        self.release()
+        for i in range(COUNT):
+            x, y, z, _ = PADS[i]
+            self.scene.put(i, i + 1, x, y, z, self.rng.uniform(0, 360))
+            self.scene.stock(i, 2, 2)
+        time.sleep(0.4)
+        for i in range(COUNT):
+            self.scene.hurt(i, self.rng.choice((100, 100, 70, 40, 20)), self.rng.choice((50, 25, 0, 0)))
+        time.sleep(0.2)
+        return self.scene.read()
+
+
+def connect(size):
+    return StageEnv(os.environ["R5C_FRAMES"], size)

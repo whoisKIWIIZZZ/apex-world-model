@@ -11,6 +11,8 @@ if ! pgrep -f "socket=/share/pa$n.sock" >/dev/null; then  # 没有声音设备�
 fi
 export WINEPREFIX=$p PULSE_SERVER=unix:/share/pa$n.sock OFFSCREEN_FRAMES=/share/$f.shm DXVK_LOG_PATH=/logs/dxvk-$n
 ( sleep 6; exec wine /python/python.exe -B -u -X utf8 'Z:\tools\input_agent.py' $((37200+n)) >/logs/input-$n.log 2>&1 ) &
+# 视场角、鼠标灵敏度与训练用的常数一致（约 120°、每计数 0.0748°）；开镜改为按住
+find $p/drive_c/users -path "*Apex_fnf*" \( -name profile.cfg -o -name settings.cfg \) -exec sed -i -E 's/^(cl_fovScale) .*/\1 "1.7"/;s/^(mouse_sensitivity) .*/\1 "1.7"/;s/"\+toggle_zoom"/"+zoom"/' {} +
 python3 /tools/own.py $n && cd /state/game-$n || exit
 exec wine explorer /desktop=c$n,1280x720 r5apex.exe -offline -windowed -noborder -w 1280 -h 720 -novid +fps_max 60 +eula_version_accepted 10 +net_useRandomKey 0 \
   +connect 127.0.0.2:37016 >/logs/client-$n.log 2>&1

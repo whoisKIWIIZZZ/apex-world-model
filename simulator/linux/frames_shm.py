@@ -30,7 +30,7 @@ class Frames:
     def read(self, after: int = 0, timeout: float = 2.0, size=None, raw=False):
         """返回 (序号, 单调时钟纳秒, H×W×3 RGB)；只接受序号大于 after 的完整帧。
 
-        size=(宽, 高) 时先缩放再换通道顺序，比处理整幅画面快。
+        size=(宽, 高) 时先缩放再换通道顺序，比处理整幅画面快；多路同时取时先 cv2.setNumThreads(1)，否则线程互相抢。
         raw=True 时第三项为 (宽, 高, 像素格式名, 原始字节)，不做任何转换，供视频编码用。
         """
         import numpy as np
@@ -40,12 +40,21 @@ class Frames:
         while time.monotonic() < deadline:
             n = self.latest
             if n <= after:
-                time.sleep(0.0005)
+                time.sleep(0.002)
                 continue
             at = HEAD.size + SLOT.size * (n % self.slots)
             begin, end, stamp, w, h, stride, fmt = SLOT.unpack_from(self.map, at)
             if begin == end == n:
                 start = self.offset + (n % self.slots) * self.slot_bytes
+                if size and not plain:
+                    # 直接从共享内存缩放，不先拷贝整幅；cv2 计算时不占 Python 的全局锁
+                    import cv2
+
+                    image = np.frombuffer(self.map, np.uint8, stride * h, start).reshape(h, stride // 4, 4)[:, :w]
+                    image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+                    if SLOT.unpack_from(self.map, at)[:2] != (n, n):
+                        continue
+                    return n, stamp, cv2.cvtColor(image, cv2.COLOR_BGRA2RGB if fmt in BGR else cv2.COLOR_RGBA2RGB)
                 raw = self.map[start : start + stride * h]
                 # 拷贝期间槽位可能被新帧覆盖，核对后才能使用。
                 if SLOT.unpack_from(self.map, at)[:2] == (n, n):
@@ -54,12 +63,6 @@ class Frames:
                             raw = b"".join(raw[k * stride : k * stride + w * 4] for k in range(h))
                         return n, stamp, (w, h, "bgra" if fmt in BGR else "rgba", raw)
                     image = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
-                    if size:
-                        import cv2
-
-                        image = cv2.resize(
-                            image, size, interpolation=cv2.INTER_AREA
-                        )
                     order = [2, 1, 0] if fmt in BGR else [0, 1, 2]
                     return n, stamp, image[..., order]
         raise TimeoutError("限时内没有新帧")

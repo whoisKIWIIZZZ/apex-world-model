@@ -5,10 +5,11 @@
 
 import bisect
 import math
+import os
 
 from duel_task import label
 
-LIFE = 200.0
+LIFE = float(os.environ.get("R5C_LIFE", 200))
 DEADLINE = 20.0
 SHARE = 0.7  # 奖励里全队平均所占比例，其余是个人的
 STEADY = 10
@@ -20,9 +21,14 @@ def side(i, count):
     return i * 2 // count
 
 
+def group(rows, i, same):
+    """同一块场地上的队友（含自己）或对手。没有 lane 字段时只有一块场地。"""
+    n, lane = len(rows), rows[i].get("lane")
+    return [j for j in range(n) if (side(j, n) == side(i, n)) == same and rows[j].get("lane") == lane]
+
+
 def foes(rows, i):
-    n = len(rows)
-    return [j for j in range(n) if side(j, n) != side(i, n) and not rows[j]["out"]]
+    return [j for j in group(rows, i, False) if not rows[j]["out"]]
 
 
 def left(rows):
@@ -59,10 +65,10 @@ def outcome(old, new, seen):
         - 2 * (b["out"] and not a["out"])
         for a, b in zip(old, new)
     ]  # fmt: skip
-    size, out = n // 2, []
+    out = []
     for i in range(n):
-        s = side(i, n) * size
-        r = SHARE * sum(own[s : s + size]) / size + (1 - SHARE) * own[i]
+        team = group(new, i, True)
+        r = SHARE * sum(own[j] for j in team) / len(team) + (1 - SHARE) * own[i]
         if seen[i] is not True:
             seen[i] = seen[i] + 1 if facing(new, i) else 0
             if seen[i] >= STEADY:
@@ -72,14 +78,22 @@ def outcome(old, new, seen):
     return out
 
 
+def settled(rows, i):
+    """这块场地是否已分出胜负：胜 1，负 −1，未分 0。"""
+    ours, theirs = (any(not rows[j]["out"] for j in group(rows, i, same)) for same in (True, False))
+    return int(ours) - int(theirs)
+
+
 def ending(rows):
-    """胜 +10、负 −10；超时按全队造成的伤害计，与双人版相同。"""
-    n, best = len(rows), winner(rows)
-    if best is not None:
-        return [10.0 if side(i, n) == best else -10.0 for i in range(n)]
-    size = n // 2
-    dealt = [sum(r["dealt"] for r in rows[s * size : (s + 1) * size]) for s in (0, 1)]
-    return [-10 * (1 - min(1.0, dealt[side(i, n)] / (LIFE * size))) for i in range(n)]
+    """胜 +10、负 −10；超时按全队造成的伤害计，与双人版相同。各场地分别结算。"""
+    out = []
+    for i in range(len(rows)):
+        if best := settled(rows, i):
+            out.append(10.0 * best)
+        else:
+            dealt = sum(rows[j]["dealt"] for j in group(rows, i, True))
+            out.append(-10 * (1 - min(1.0, dealt / (LIFE * len(group(rows, i, False))))))
+    return out
 
 
 def moment(history, times, t):
@@ -131,11 +145,11 @@ def aims(history, times, t, i, view, focal, scale):
 
 def overview(rows, i, start, deadline=DEADLINE):
     """价值网络用的全局状态：自己、队友、对手（近的在前）。策略看不到它。"""
-    n, me = len(rows), rows[i]
+    me = rows[i]
     yaw = math.radians(me["angles"][1])
     out = [me["left"] / LIFE, max(0, me["clip"]) / 27, me["angles"][0] / 45, (rows[0]["time"] - start) / deadline]
     for room, same in ((MATES, True), (FOES, False)):
-        others = [j for j in range(n) if j != i and (side(j, n) == side(i, n)) == same]
+        others = [j for j in group(rows, i, same) if j != i]
         others.sort(key=lambda j: (rows[j]["out"], math.dist(rows[j]["pos"], me["pos"])))
         for j in (others + [None] * room)[:room]:
             if j is None:

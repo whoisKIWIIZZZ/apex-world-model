@@ -104,7 +104,7 @@ class RealtimeTest(unittest.TestCase):
     def test_keys_depend_on_being_armed(self):
         sent = []
         hand = types.SimpleNamespace(zoom=lambda t: 0.0, set=lambda keys, dx, dy: sent.append(keys))
-        env = types.SimpleNamespace(hands=[hand], owed=[[0.0, 0.0]], ease=RealtimeDuel.ease)
+        env = types.SimpleNamespace(taps=(), hands=[hand], owed=[[0.0, 0.0]], ease=RealtimeDuel.ease)
         for key, armed, k in ((0, False, 0), (0, False, 6), (0, True, 0), (1, True, 0), (1, False, 0)):
             RealtimeDuel.act(env, [[0, 0, 0, key, 1, 0]], k, [armed])
         self.assertEqual(sent, [("interact",), (None,), ("aim", None), ("aim", "attack"), (None,)])
@@ -112,7 +112,7 @@ class RealtimeTest(unittest.TestCase):
     def test_big_turn_reaches_the_chosen_angle(self):
         sent = []
         hand = types.SimpleNamespace(zoom=lambda t: 0.0, set=lambda keys, dx, dy: sent.append(round(dx * COUNTS)))
-        env = types.SimpleNamespace(hands=[hand], owed=[[0.0, 0.0]], ease=RealtimeDuel.ease)
+        env = types.SimpleNamespace(taps=(), hands=[hand], owed=[[0.0, 0.0]], ease=RealtimeDuel.ease)
         for k in range(SEEK_HOLD):
             RealtimeDuel.act(env, [[0, 1, 0, 3, 0, SEEK.index(-90)]], k)
         self.assertAlmostEqual(sum(sent) * COUNT_DEGREES, -90, delta=1)

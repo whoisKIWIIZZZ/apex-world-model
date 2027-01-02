@@ -52,6 +52,9 @@ class Camera(threading.Thread):
         super().__init__(daemon=True)
         self.client, self.size = client, size
         self.last = self.error = None
+        import cv2
+
+        cv2.setNumThreads(1)  # 每路本来就有一个线程；默认的线程池会互相抢，六路时把编码从 23 ms 拖到 46 ms
         self.start()
 
     def run(self):
@@ -157,9 +160,11 @@ class RealtimeDuel(LocalDuel):
         self.watcher.start()
         self.due = time.monotonic()
 
+    taps = ()  # 每人另外要按的键，如打药
+
     def act(self, actions, k, armed=(True, True)):
         """k 为回合内的步数，决定大转身进行到哪里；armed 为策略自己判断的“能不能打”。"""
-        for hand, action, ready, owed in zip(self.hands, actions, armed, self.owed):
+        for i, (hand, action, ready, owed) in enumerate(zip(self.hands, actions, armed, self.owed)):
             move, dx, dy, key = (h[i] for h, i in zip(ACTIONS, action))
             aim = ("aim",) if action[4] and ready else ()
             if ready and key == "interact" or not ready and key == "attack":
@@ -173,7 +178,7 @@ class RealtimeDuel(LocalDuel):
                 owed[0] = 0.0
             else:
                 dx = self.ease(owed, 0, dx)
-            hand.set((*move, *aim, key), dx, self.ease(owed, 1, dy))
+            hand.set((*move, *aim, key, *(self.taps[i] if self.taps else ())), dx, self.ease(owed, 1, dy))
 
     @staticmethod
     def ease(owed, axis, wanted):

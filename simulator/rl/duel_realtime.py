@@ -40,7 +40,7 @@ DRILL_SHARE = 0.25  # 进入蓝箱阶段后仍保留的转身练习比例
 MOVE_HOLD, KEY_HOLD, AIM_HOLD = 18 * HZ // 60, -(-3 * HZ // 60), 12 * HZ // 60
 HEARD = 30  # 听最近 30 步（0.5 秒）
 BACK = -(-3 * HZ // 60)  # 60 Hz 时 运动特征与 3 帧（50 ms）前的画面比较
-CAPACITY = 7000  # 一批最多保存的画面数，约 14 GB 显存
+CAPACITY = int(os.environ.get("R5C_CAPACITY", 7000))  # 一批最多保存的画面数，约 14 GB 显存
 BATCH_FRAMES = 4000
 # 抖动惩罚：相邻两帧所选转动每相差 1° 扣这么多；转动头的探索奖励也调低。
 RIVAL = os.environ.get("R5C_RIVAL") == "1"  # 对手是真人：只用策略一方（下标 0）的轨迹训练

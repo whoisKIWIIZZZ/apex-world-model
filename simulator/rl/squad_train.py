@@ -23,7 +23,7 @@ from duel_realtime import (
 )  # fmt: skip
 from realtime_env import HZ, SEEK_HOLD
 from squad_env import IDLE, connect
-from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, side, winner
+from squad_task import DEADLINE, LIFE, OVERVIEW, aims, ending, facing, left, moment, outcome, overview, settled, side, winner
 from torch import nn
 from vision import FOCAL, GRID, HEIGHT, SCALE, WIDTH, ZOOM_FOCAL
 
@@ -34,6 +34,7 @@ TURN = float(os.environ.get("R5C_SPREAD", 30))  # 出生朝向最多偏多少度
 PAST, SCRIPT = 0.2, 0.15  # 对手是过去的存档、脚本的回合比例
 LONGEST = round(DEADLINE * HZ * COUNT) + 2 * COUNT
 BATCH = 4500
+WON = {1: 1, -1: 0, 0: None}
 KEEP_EVERY = 10  # 每这么多次更新存一份到对手池
 
 
@@ -58,7 +59,7 @@ class SquadTrainer(base.Trainer):
         self.everyone = Fast(self.agent, COUNT)
         self.team = {"new": Fast(self.agent, EACH), "first": Fast(self.initial, EACH), "past": Fast(self.past, EACH)}
         self.tally = {k: deque(maxlen=40) for k in ("first", "past", "script")}
-        self.drilling, self.versus = False, 0.0
+        self.drilling, self.versus, self.still = False, 0.0, False
 
     def assess(self, old, now):
         heads, _ = super().assess(old, now)
@@ -72,23 +73,38 @@ class SquadTrainer(base.Trainer):
         # 各 Fast 的输出缓冲是独立的，可以先后运行再拼接。
         return torch.cat([self.team["new" if s == mine else kind](*get(s * EACH, (s + 1) * EACH)) for s in (0, 1)])
 
+    def begin(self, kind):
+        """摆好一回合，返回两队距离。"""
+        gap = float(self.rng.uniform(*GAP))
+        self.env.reset(gap, TURN)
+        return gap
+
+    def assist(self, k, rows, sight, living, sent):
+        """发出动作前的最后一步，可直接改 sent。返回每人的扳机和开镜是否被别的动作占用。"""
+        return [False] * COUNT
+
+    def extra(self, old, new):
+        """每人额外的即时奖励。"""
+        return 0.0
+
     @torch.no_grad()
     def play(self, kind="self", first=0):
         """打一回合，画面特征写入 bank[first:]。返回可用于训练的轨迹和统计。"""
         env, n = self.env, COUNT
         mine = self.round % 2
         learn = [i for i in range(n) if kind == "self" or side(i, n) == mine]
-        gap = float(self.rng.uniform(*GAP))
-        env.reset(gap, TURN)
+        gap = self.begin(kind)
         minds = [Memory() for _ in range(n)]
         seen, used, k = [False] * n, 1, 0
         held = np.zeros((n, 6), int)
         heard = np.zeros((n, HEARD, 2 * BANDS), np.float32)
         tracks = [dict(now=[], old=[], act=[], mask=[], logp=[], reward=[], note=[]) for _ in range(n)]
-        loop, age, last, stale = [], [], time.monotonic(), 0
+        loop, age, last, stale, parts = [], [], time.monotonic(), 0, []
         neutral = np.array(IDLE)
         while first + n * (k + 1) <= CAPACITY:
+            marks = [time.monotonic()]
             images, stamps, views, zooms, _, repeated = env.observe()
+            marks.append(time.monotonic())
             sounds = env.listen()
             heard = np.concatenate((heard[:, sounds.shape[1] :], sounds), 1)
             stale += sum(repeated)
@@ -99,20 +115,22 @@ class SquadTrainer(base.Trainer):
             if k:
                 gained = np.zeros(n)
                 for (_, a), (_, b) in zip(fresh, fresh[1:]):
-                    gained += outcome(a, b, seen)
+                    gained += np.array(outcome(a, b, seen)) + self.extra(a, b)
                 for t, g, alive in zip(tracks, gained, living):  # 出局后的收益不再计入
                     if alive:
                         t["reward"].append(float(g))
             if done:
                 break
-            living = [not r["out"] for r in rows]
+            living = [not r["out"] and not r.get("rest") for r in rows]
             at, old = first + n * k, first + n * max(0, k - BACK)
             self.bank[at : at + n].copy_(self.encoder.encode_pair(images))
+            marks.append(time.monotonic())
             self.sounds[at : at + n] = torch.from_numpy(heard).cuda()
             self.zooms[at : at + n] = torch.tensor(zooms, device="cuda", dtype=torch.float32)
             yaws = [view[1] - aim[1] for view, aim in zip(views, zooms)]
             self.memories[at : at + n] = torch.tensor([m.recall(y) for m, y in zip(minds, yaws)], device="cuda", dtype=torch.float32)
             out = self.infer(kind, mine, old, at).float().cpu().numpy().astype(np.float64)
+            marks.append(time.monotonic())
             out, (_, sight, yaw, stage) = out[:, :-4], out[:, -4:].T
             sees = sight > 0.5
             allowed = np.array([m.allowed(s) for m, s in zip(minds, sees)])
@@ -121,14 +139,18 @@ class SquadTrainer(base.Trainer):
             acts, logps = draw(self.rng, out)
             mask = np.array(masks(k))
             held = np.where(mask, acts, held)
+            if self.still:
+                held[:, 0], mask[0] = 0, False
             held[sees, 5] = 0
             sent = np.where(np.array(living)[:, None], held, neutral)
+            busy = self.assist(k, rows, sight, living, sent)
             env.act(sent.tolist(), k, stage == 2)
             if kind == "script":
                 env.script([i for i in range(n) if i not in learn])
             for i, mind in enumerate(minds):
                 mind.note(sees[i], views[i][1], yaw[i], yaws[i], SEEK[held[i, 5]] if mask[5] else 0)
             now = time.monotonic()
+            parts.append(np.diff([*marks, now]) * 1000)
             loop.append((now - last) * 1000)
             age.append((now - min(stamps)) * 1000)
             last = now
@@ -138,7 +160,7 @@ class SquadTrainer(base.Trainer):
                 t["now"].append(at + i)
                 t["old"].append(old + i)
                 t["act"].append(held[i].copy())
-                heads = mask & np.array((True, held[i, 5] == 0, True, True, True, True))
+                heads = mask & np.array((True, held[i, 5] == 0, True, not busy[i], not busy[i], True))
                 t["mask"].append(heads)
                 t["logp"].append(float((logps[i] * heads).sum()))
                 t["note"].append((stamps[i], views[i], zooms[i][0], bool(sees[i])))
@@ -155,7 +177,8 @@ class SquadTrainer(base.Trainer):
         best = winner(final)
         if kind != "self":
             dealt = [sum(r["dealt"] for r in final[s * EACH : (s + 1) * EACH]) for s in (0, 1)]
-            self.tally[kind].append((None if best is None else int(best == mine), dealt[mine], dealt[1 - mine]))
+            for i in sorted({r.get("lane"): i for i, r in enumerate(final) if side(i, n) == mine}.values()):  # 每块场地一个结果
+                self.tally[kind].append((WON[settled(final, i)], dealt[mine], dealt[1 - mine]))
         pct = lambda x: [round(float(v), 1) for v in np.percentile(x[1:] or [0], [50, 95])]
         metrics = dict(
             round=self.round, kind=kind, mine=mine, winner=best, left=left(final), seconds=round(final[0]["time"] - env.start, 1), frames=k,
@@ -164,7 +187,8 @@ class SquadTrainer(base.Trainer):
             visible=round(float(np.mean([bool(r["see"]) for _, h in history for r in h if not r["out"]])), 2),
             ads=round(float(np.mean([a[4] for t in tracks for a in t["act"]])), 2),
             returns=[round(sum(t["reward"]), 1) for t in tracks], flips=round(float(np.mean([t["flips"] for t in tracks])), 1),
-            loop_ms=pct(loop), photon_to_action_ms=pct(age), stale=round(stale / (n * k), 2),
+            loop_ms=pct(loop), parts_ms=np.median(parts, 0).round(1).tolist(),  # 取画面（含等待）、声音和上传、推理、其余
+            photon_to_action_ms=pct(age), stale=round(stale / (n * k), 2),
         )  # fmt: skip
         with (RUN / "rounds.jsonl").open("a") as f:
             f.write(json.dumps(dict(metrics=metrics, history=history)) + "\n")

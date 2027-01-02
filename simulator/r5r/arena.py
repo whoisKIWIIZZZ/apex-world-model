@@ -46,9 +46,14 @@ PLAYLIST='''		fs_snd
 			} } }
 		}
 '''
+API="RL_Train RL_Hold RL_Put RL_Out RL_Shop RL_Close RL_Rows RL_Ground RL_Clear RL_Drive RL_Hurt RL_Stock".split()
+STORE="\nstruct RLInfo\n{\n	bool out = false\n	int lane = 0\n	float dealt = 0.0\n	float taken = 0.0\n	int downs = 0\n}\n\nstruct\n{\n	bool on = false\n	table< entity, RLInfo > info\n} RLT\n\n"
 SERVER=[
+ # 训练模式下比赛循环原地等待
+ ("	while( Time() <= FS_SND.endTime )\n	{\n		AttackersAlive = ","	while( Time() <= FS_SND.endTime )\n	{\n		if( RL_Hold() )\n		{\n			wait 0.1\n			continue\n		}\n		AttackersAlive = "),
  ("			player.p.availableMoney = 500\n","			player.p.availableMoney = 2000\n"),  # 第一回合就够买一把冲锋枪
- ("global function _GamemodeSND_Init\n","global function _GamemodeSND_Init\nglobal function RL_State\nglobal function RL_Buy\nglobal function RL_Bot\n"),
+ ("global function _GamemodeSND_Init\n","global function _GamemodeSND_Init\nglobal function RL_State\nglobal function RL_Buy\nglobal function RL_Bot\n"+"".join(f"global function {n}\n" for n in API)),
+ ("} FS_SND\n","} FS_SND\n"+STORE),
  # 等人齐
  ("		wait 5\n		\n		if(GetPlayerArray().len() < GetCurrentPlaylistVarInt( \"max_players\", 0 ))","		while( GetPlayerArray().len() < GetCurrentPlaylistVarInt( \"max_players\", 0 ) ) wait 1\n		wait 5\n		\n		if( true )"),
  ('"SEARCH AND DESTROY", "STARTING - Get six points to win"','"ARENAS", "STARTING - Win three rounds"'),
@@ -61,14 +66,21 @@ SERVER=[
  # 超时判胜
  ("savedbombstate < bombState.ONGROUND_PLANTED )\n		{\n			FS_SND.winnerTeam = Sh_GetDefenderTeam()\n","savedbombstate < bombState.ONGROUND_PLANTED )\n		{\n			int attackScore = AttackersAlive.len() * 1000\n			int defendScore = DefendersAlive.len() * 1000\n			foreach( p in AttackersAlive ) attackScore += p.GetHealth() + p.GetShieldHealth()\n			foreach( p in DefendersAlive ) defendScore += p.GetHealth() + p.GetShieldHealth()\n			FS_SND.winnerTeam = attackScore > defendScore ? Sh_GetAttackerTeam() : Sh_GetDefenderTeam()\n"),
  ('	player.GiveOffhandWeapon( "mp_ability_emote_projector", OFFHAND_EQUIPMENT )	\n',""),
+ ("weaponEntity.SetMods( mods )","RL_Mods( weaponEntity, mods )",2),("givenWeapon.SetMods( mods )","RL_Mods( givenWeapon, mods )"),
  ("	player.SetMaxHealth( 75 )\n	player.SetHealth( 75 )\n	player.SetMoveSpeedScale(1)\n","	player.SetMaxHealth( 100 )\n	player.SetHealth( 100 )\n	player.SetMoveSpeedScale(1)\n"),
 ]
 # 这个版本没有随附炸弹物品 snd_bomb，登记它会让两端脚本报错停住
-SHARED=[("SND_ROUNDS_TO_WIN = 6","SND_ROUNDS_TO_WIN = 3"),('SURVIVAL_CountItemsInInventory( player, "snd_bomb" )','SURVIVAL_CountItemsInInventory( player, "health_pickup_ultimate" )',5),
+SHARED=[("		file.AllMenuElements.append( menuElement  )\n","		if( menuElement.weaponref != \"mp_weapon_sniper\" ) file.AllMenuElements.append( menuElement )\n"),  # 这把枪没有数据，一买服务端就停
+ ("SND_ROUNDS_TO_WIN = 6","SND_ROUNDS_TO_WIN = 3"),('SURVIVAL_CountItemsInInventory( player, "snd_bomb" )','SURVIVAL_CountItemsInInventory( player, "health_pickup_ultimate" )',5),
  # 随附的数据表里图标是字符串
  ('GetDataTableAsset( dataTable, i, GetDataTableColumnByName( dataTable, "icon" ) )','CastStringToAsset( GetDataTableString( dataTable, i, GetDataTableColumnByName( dataTable, "icon" ) ) )')]
+# 关菜单后屏蔽视角、等手柄摇杆回中；鼠标等不到放行，会一直转不了头
+# 菜单开着时又开一次会锁两层输入，关一次只解开一层，从此转不了头
+CLIENT=[("bool showSavedWeapons)\n{\n	EmitSoundOnEntity( GetLocalClientPlayer(), \"Music_CharacterSelect_Wattson\" )\n","bool showSavedWeapons)\n{\n	if ( file.isShowingBuyMenu ) FlowstateSND_CustomBuyMenu_Stop()\n	EmitSoundOnEntity( GetLocalClientPlayer(), \"Music_CharacterSelect_Wattson\" )\n"),
+ ("		HudInputContext inputContext\n		inputContext.keyInputCallback = BuyMenuCleanup_HandleKeyInput\n		inputContext.viewInputCallback = BuyMenuCleanup_HandleViewInput\n		HudInput_PushContext( inputContext )\n","")]
 LOOT=[('healthPickup.lootData = SURVIVAL_Loot_GetLootDataByRef( "snd_bomb" )','healthPickup.lootData = SURVIVAL_Loot_GetLootDataByRef( "health_pickup_health_small" )'),("	healthKitUseOrder.append(eHealthPickupType.SND_BOMB)\n","")]
-USE=[('bomb.lootData = SURVIVAL_Loot_GetLootDataByRef( "snd_bomb" )','bomb.lootData = SURVIVAL_Loot_GetLootDataByRef( "health_pickup_health_small" )'),
+USE=[("		if( Gamemode() == eGamemodes.fs_snd && itemName == \"snd_bomb\" || Gamemode() != eGamemodes.fs_snd )\n","		if( itemName != \"\" )\n"),  # 原来在这个模式里打药不扣数量
+     ('bomb.lootData = SURVIVAL_Loot_GetLootDataByRef( "snd_bomb" )','bomb.lootData = SURVIVAL_Loot_GetLootDataByRef( "health_pickup_health_small" )'),
      ("	if( Gamemode() == eGamemodes.fs_snd )\n		file.consumableUseOrder.append( eConsumableType.SND_BOMB )\n","")]
 def patch(path,changes):
     raw=path.read_bytes().decode("utf-8","surrogateescape"); crlf="\r\n" in raw; s=raw.replace("\r\n","\n")
@@ -78,7 +90,7 @@ def patch(path,changes):
     return (s.replace("\n","\r\n") if crlf else s).encode("utf-8","surrogateescape")
 def overlay(src,players=6):
     api=(Path(__file__).parent/"rl_api.nut").read_bytes()
-    return {V+"_gamemode_snd.nut":patch(src/(V+"_gamemode_snd.nut"),SERVER)+api,V+"sh_gamemode_snd.nut":patch(src/(V+"sh_gamemode_snd.nut"),SHARED),
+    return {V+"_gamemode_snd.nut":patch(src/(V+"_gamemode_snd.nut"),SERVER)+api,V+"cl_gamemode_snd.nut":patch(src/(V+"cl_gamemode_snd.nut"),CLIENT),V+"sh_gamemode_snd.nut":patch(src/(V+"sh_gamemode_snd.nut"),SHARED),
             "platform/scripts/vscripts/sh_survival_loot.gnut":patch(src/"platform/scripts/vscripts/sh_survival_loot.gnut",LOOT),
             "platform/scripts/vscripts/weapons/mp_ability_consumable.nut":patch(src/"platform/scripts/vscripts/weapons/mp_ability_consumable.nut",USE),
             "platform/playlists_r5_patch.txt":patch(src/"platform/playlists_r5_patch.txt",[("		fs_scenarios\n		{\n			inherit defaults\n			vars\n",PLAYLIST.replace("max_players 6",f"max_players {players}")+"		fs_scenarios\n		{\n			inherit defaults\n			vars\n")])}
