@@ -1,3 +1,4 @@
+import math
 import random
 import sys
 import tempfile
@@ -38,6 +39,23 @@ class Lanes(unittest.TestCase):
         got = ending(self.rows)
         self.assertEqual((got[0], got[3], got[2], got[5]), (10, -10, -10, 10))
         self.assertEqual(got[1], -10)
+
+
+class Ledge(unittest.TestCase):
+    def test_pairs_never_straddle_the_ledge(self):
+        from stage_env import PADS, Arena, split
+
+        arena = Arena.__new__(Arena)
+        arena.rng, arena.lanes, put = random.Random(3), [0] * 6, {}
+        arena.load()
+        arena.put = lambda i, lane, x, y, z, yaw, gun=None: put.__setitem__(i, (x, y))
+        pad = lambda p: min(range(len(PADS)), key=lambda k: math.dist(p[:2], PADS[k][:2]))
+        for _ in range(400):
+            arena.deal(STAGES[5], ["g"] * 6)
+            for k in range(3):
+                self.assertFalse(split(pad(put[k]), (put[k], put[k + 3])))
+            for a, b in arena.lanes_at([220, 260, 300]):
+                self.assertFalse(split(pad(a), (a, b)))
 
 
 class Recoil(unittest.TestCase):
@@ -169,7 +187,7 @@ class Healing(unittest.TestCase):
         from medic import Medic, Patient
 
         medic = Medic()
-        for _ in range(60):
+        for _ in range(120):  # 60 回合时约四分之一的随机初值还没学会
             p, r, n = Patient(medic), hurt(shield=0, kits=0), 0
             for t in range(36):
                 p.tick(r, False, t / 2)

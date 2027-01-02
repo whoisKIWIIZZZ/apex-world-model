@@ -233,8 +233,8 @@ class SquadTrainer(base.Trainer):
         return [tracks[i] for i in learn if tracks[i]["now"]], metrics
 
     def judge_round(self, tracks, history, times):
-        """回合后补上监督、全局状态和价值。返回 [只有队友在画面里时误认成敌人的比例, 敌人在时漏看的比例]。"""
-        alone, missed = [], []
+        """回合后补上监督、全局状态和价值。返回 [只有队友在画面里时误认成敌人的比例, 敌人在时漏看的比例, 画面里没人却以为看见敌人的比例]。"""
+        alone, missed, ghosts = [], [], []
         ready = self.env.recoil(times[-1])
         for i, t in enumerate(tracks):
             act = np.array(t["act"]).reshape(-1, 6)
@@ -268,11 +268,13 @@ class SquadTrainer(base.Trainer):
                     missed.append(not saw)
                 elif mates:
                     alone.append(saw)
+                else:
+                    ghosts.append(saw)
             if views:
                 states = torch.tensor(views, device="cuda", dtype=torch.float32)
                 self.states[torch.tensor(t["now"], device="cuda")] = states
                 t["value"] = self.judge(states)[:, 0].tolist()
-        return [round(float(np.mean(x)), 2) if len(x) >= 10 else None for x in (alone, missed)]
+        return [round(float(np.mean(x)), 2) if len(x) >= 10 else None for x in (alone, missed, ghosts)]
 
     @torch.no_grad()
     def aim_error(self, now, labels):

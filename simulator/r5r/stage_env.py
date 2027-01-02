@@ -32,6 +32,7 @@ PADS = (
     (-2000, 3240, 192, 400), (2080, 3160, 192, 320), (2080, 3960, 192, 320), (-2000, 4040, 192, 320),
     (3600, 2280, 129, 240), (-3280, 2600, 129, 240), (-2320, 1480, 127, 240), (2400, 1480, 127, 240),
 )  # fmt: skip
+LEDGE = 1345  # 最后两块场地 y 在这以南有遮挡：一南一北就互相看不见、打不到
 APART = ((3, 4, 5, 6, 7), (1, 5, 6, 7), (0, 1, 7))  # 每组内的场地两两看不见
 OPEN = (0, 1, 2, 3)  # 放得下六个人的
 BENCH = (2400, 1480, 127)  # 出局的人去这里站着，以上四块都看不见它
@@ -40,6 +41,11 @@ GUN = "mp_weapon_r97"
 # 按住不会连发的枪，开火时反复点按
 TAP = {"mp_weapon_" + n for n in ("semipistol", "wingman", "shotgun_pistol", "mastiff", "energy_shotgun", "hemlok", "pdw", "dmr")}
 REST = 4  # 30 Hz 下每 4 步按一次
+
+
+def split(pad, ends):
+    """两人是否被场地里的遮挡隔开。ends 为双方 (x, y, …)。"""
+    return pad in (6, 7) and (ends[0][1] < LEDGE) != (ends[1][1] < LEDGE)
 
 
 class Arena:
@@ -148,10 +154,15 @@ class Arena:
             out = []
             for d, a, b in picks:
                 if a == b:  # 同一块平地上相对而立
-                    (x, y, z, half), way = PADS[a], rng.uniform(0, 2 * math.pi)
-                    c, s = math.cos(way), math.sin(way)
-                    reach = min(d / 2, half / max(abs(c), abs(s)) - 20)
-                    out.append(((x - reach * c, y - reach * s, z), (x + reach * c, y + reach * s, z)))
+                    x, y, z, half = PADS[a]
+                    while True:
+                        way = rng.uniform(0, 2 * math.pi)
+                        c, s = math.cos(way), math.sin(way)
+                        reach = min(d / 2, half / max(abs(c), abs(s)) - 20)
+                        ends = ((x - reach * c, y - reach * s, z), (x + reach * c, y + reach * s, z))
+                        if not split(a, ends):
+                            break
+                    out.append(ends)
                 else:
                     out.append(tuple(map(tuple, (spots[a], spots[b]) if rng.random() < 0.5 else (spots[b], spots[a]))))
             return out
@@ -186,15 +197,17 @@ class Arena:
         way = rng.uniform(0, 360)  # 两队连线的方向；每块场地另外随机
         for k in range(3):
             x, y, z, half = PADS[pads[k]]
-            if stage.each == 1:
-                way = rng.uniform(0, 360)
-            c, s = math.cos(math.radians(way)), math.sin(math.radians(way))
-            reach = min(gap / 2, half / max(abs(c), abs(s)) - 20)
-            aside = (k - 1) * 90 if stage.each == 3 else rng.uniform(-30, 30)
-            for team in (0, 1):
-                sign = -1 if team == 0 else 1
-                px, py = x + sign * reach * c - aside * s, y + sign * reach * s + aside * c
-                px, py = (min(max(v, m - half), m + half) for v, m in ((px, x), (py, y)))
+            while True:
+                if stage.each == 1:
+                    way = rng.uniform(0, 360)
+                c, s = math.cos(math.radians(way)), math.sin(math.radians(way))
+                reach = min(gap / 2, half / max(abs(c), abs(s)) - 20)
+                aside = (k - 1) * 90 if stage.each == 3 else rng.uniform(-30, 30)
+                ends = [(x + sign * reach * c - aside * s, y + sign * reach * s + aside * c) for sign in (-1, 1)]
+                ends = [tuple(min(max(v, m - half), m + half) for v, m in zip(e, (x, y))) for e in ends]
+                if stage.each == 3 or not split(pads[k], ends):
+                    break
+            for team, (px, py) in enumerate(ends):
                 i = k + 3 * team
                 self.put(i, 1 if stage.each == 3 else k + 1, px, py, z, way + (0 if team == 0 else 180) + turn(), guns[i])
         return gap
@@ -271,8 +284,12 @@ class StageEnv(SquadDuel):
             time.sleep(0.8)
             rows = self.scene.read()
             bad = [r for r in rows if r["out"] or r["left"] < 150 or (r["clip"] <= 0 and r["gun"] == GUN)]
-            if not bad:
+            blind = [k for k in range(3) if stage.each == 1 and k + 3 not in rows[k]["see"]]
+            if not bad and not blind:
                 break
+            if not bad:  # 隔着东西就换个位置；三次都这样也照常开始
+                print("互相看不见，重摆", [(rows[k]["pos"], rows[k + 3]["pos"]) for k in blind], flush=True)
+                continue
             print("开局异常", [(r["pos"], r["left"], r["gun"]) for r in bad], flush=True)
             if not left:
                 raise RuntimeError(f"对战初始状态异常：{bad[0]}")

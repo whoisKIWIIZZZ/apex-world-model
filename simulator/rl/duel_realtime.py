@@ -671,7 +671,11 @@ class Trainer:
         left_over = torch.where(lacking, (wares[:, 4] - self.zooms[now, 1] + 180) % 360 - 180, left_over)
         shown = torch.where(lacking, wares[:, 2], labels[:, 2]) > 0
         choices = torch.tensor(SEEK[1:], device="cuda", dtype=torch.float32)
-        lesson = (left_over[:, None] - choices).abs().argmin(1) + 1
+        # 已经朝一边转就只能接着转：标签改成沿这个方向还差多少，否则教的是不允许做的动作，会停住。
+        free = self.allowed[now]
+        right, left = free[:, SEEK.index(90)], free[:, SEEK.index(-90)]
+        ahead = torch.where(right & ~left & (left_over < -60), left_over + 360, torch.where(left & ~right & (left_over > 60), left_over - 360, left_over))
+        lesson = (ahead[:, None] - choices).abs().argmin(1) + 1
         lesson[shown | (left_over.abs() < 20)] = 0
         hidden = (labels[:, 2] == 0) & (bearing[:, 0].abs() > 0.3)
         side = None
